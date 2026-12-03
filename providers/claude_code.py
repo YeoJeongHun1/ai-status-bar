@@ -58,49 +58,89 @@ class ClaudeCode(Provider):
     usage_page = "https://claude.ai/settings/usage"
     supports_official = True
     help_key = "help_claude_body"
+    env_var = "CLAUDE_CONFIG_DIR"
+    cli_name = "claude"
+    login_args = ("auth", "login")      # `claude auth login --help` 로 확인 (Claude Code 2.1.x)
+    home_dir_name = ".claude"           # 기본 폴더는 계정 정보를 홈의 .claude.json 에 쓴다 — 환경변수를 주면 폴더 안에 쓴다
 
     # --- 계정 ---
-    def discover(self):
-        """CLAUDE_CONFIG_DIR + 홈의 .claude* 중 .credentials.json 이 있는 것.
+    def discover_sources(self):
+        """CLAUDE_CONFIG_DIR + 홈의 .claude* + Orca 계정 프로필(orca/claude-profiles/*/home) 중 .credentials.json 이 있는 것.
         macOS 는 파일이 없어도 키체인 항목이 있으면 기본 폴더 하나를 더 찾는다 (항목 존재만 확인 — 다이얼로그 없음)."""
         found, seen = [], set()
         home = os.path.expanduser("~")
         cands = []
         if os.environ.get("CLAUDE_CONFIG_DIR"):
-            cands.append(os.environ["CLAUDE_CONFIG_DIR"])
+            cands.append((os.environ["CLAUDE_CONFIG_DIR"], "env"))
         try:
-            cands += [os.path.join(home, n) for n in sorted(os.listdir(home)) if n.startswith(".claude")]
+            cands += [(os.path.join(home, n), "home") for n in sorted(os.listdir(home)) if n.startswith(".claude")]
         except OSError:
             pass
-        for d in cands:
+        cands += [(d, "orca") for d in orca_profile_homes()]
+        for d, src in cands:
             d = os.path.abspath(d)
             key = os.path.normcase(d)
             if key in seen or not os.path.isfile(os.path.join(d, self.cred_file)):
                 continue
             seen.add(key)
-            found.append(d)
+            found.append((d, src))
         if IS_MAC:
             d = os.path.abspath(DEFAULT_CONFIG_DIR)
             if os.path.normcase(d) not in seen and keychain_item_exists():
-                found.insert(0, d)
+                found.insert(0, (d, "keychain"))
         return found
 
-    def label(self, path):
-        """로그인 때 저장되는 .claude.json 의 oauthAccount.emailAddress 앞부분. 없으면 폴더 이름."""
+    def _account_json_candidates(self, path):
         home = os.path.expanduser("~")
         candidates = [os.path.join(path, ".claude.json")]
         if os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.join(home, ".claude")):
             candidates.append(os.path.join(home, ".claude.json"))   # 기본 폴더는 홈에 .claude.json 이 있다
-        for p in candidates:
+        return candidates
+
+    def _oauth_account(self, path):
+        for p in self._account_json_candidates(path):
             try:
                 with open(p, encoding="utf-8") as f:
-                    email = (json.load(f).get("oauthAccount") or {}).get("emailAddress")
-                if email:
-                    return email.split("@")[0]
+                    oa = json.load(f).get("oauthAccount") or {}
+                if isinstance(oa, dict) and oa:
+                    return oa
             except Exception:
                 pass
+        return {}
+
+    def label(self, path):
+        """로그인 때 저장되는 .claude.json 의 oauthAccount.emailAddress 앞부분. 없으면 폴더 이름 (Orca 프로필은 orca-<id 앞 6자>)."""
+        email = self._oauth_account(path).get("emailAddress")
+        if email:
+            return str(email).split("@")[0]
+        orca = orca_profile_id(path)
+        if orca:
+            return "orca-" + orca[:6]
         name = os.path.basename(os.path.normpath(path))
         return "default" if name == ".claude" else name.lstrip(".").replace("claude-", "") or name
+
+    def identity(self, path):
+        """같은 계정 판별 — .claude.json oauthAccount 의 accountUuid + organizationUuid (같은 사람이라도 조직이 다르면 다른 계정).
+        없으면 .credentials.json 의 같은 두 필드(최신 Claude Code 가 함께 저장). 키체인은 보지 않는다(다이얼로그 방지)."""
+        oa = self._oauth_account(path)
+        acc, org = oa.get("accountUuid"), oa.get("organizationUuid")
+        if not acc:
+            try:
+                with open(os.path.join(path, self.cred_file), encoding="utf-8") as f:
+                    o = json.load(f).get("claudeAiOauth") or {}
+                acc, org = o.get("accountUuid"), o.get("organizationUuid")
+            except Exception:
+                return None
+        return f"{acc}|{org or ''}" if acc else None
+
+    def token_expiry(self, path):
+        """.credentials.json 의 expiresAt (파일만 — 키체인은 읽지 않는다). 모르면 None."""
+        try:
+            with open(os.path.join(path, self.cred_file), encoding="utf-8") as f:
+                ms = (json.load(f).get("claudeAiOauth") or {}).get("expiresAt")
+            return datetime.fromtimestamp(float(ms) / 1000) if ms else None
+        except Exception:
+            return None
 
     def info(self, path):
         cp = os.path.join(path, self.cred_file)
@@ -141,6 +181,36 @@ class ClaudeCode(Provider):
     # --- 공식 모드 ---
     def fetch_official(self, path):
         return read_official(path)
+
+
+# ---------- Orca 계정 프로필 ----------
+# Orca(데스크톱 앱)는 Claude 계정을 프로필마다 폴더 하나로 둔다: <orca>/claude-profiles/<id>/home/ (= CLAUDE_CONFIG_DIR).
+# 이 앱은 그 폴더를 «읽기만» 한다 — Orca 의 profile.json 도, 활성 계정 전환도 건드리지 않는다.
+
+def orca_root():
+    """Windows: %APPDATA%\\orca · macOS: ~/Library/Application Support/orca. (테스트가 바꿔 끼운다)"""
+    if IS_MAC:
+        return os.path.join(os.path.expanduser("~/Library/Application Support"), "orca")
+    return os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "orca")
+
+
+def orca_profile_homes():
+    base = os.path.join(orca_root(), "claude-profiles")
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return []
+    return [os.path.join(base, n, "home") for n in names if os.path.isdir(os.path.join(base, n, "home"))]
+
+
+def orca_profile_id(path):
+    """path 가 <orca>/claude-profiles/<id>/home 이면 <id>, 아니면 None."""
+    p = os.path.normcase(os.path.abspath(path)).rstrip("\\/")
+    base = os.path.normcase(os.path.abspath(os.path.join(orca_root(), "claude-profiles")))
+    parent, leaf = os.path.split(p)
+    if leaf != "home" or os.path.dirname(parent) != base:
+        return None
+    return os.path.basename(parent) or None
 
 
 # ---------- 자격증명 소스: 파일 → (macOS) 키체인 ----------

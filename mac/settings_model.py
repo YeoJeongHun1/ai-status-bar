@@ -11,6 +11,8 @@ import json
 import os
 from datetime import datetime, timedelta
 
+import accounts as acc
+import bar_model as bm
 from i18n import SUPPORTED
 from providers import get as get_provider
 
@@ -38,14 +40,17 @@ SAMPLE_ENTRIES = [{"provider": "claude_code", "path": "sample-claude", "label": 
 
 # ---------- 폼 ----------
 
-def new_row(provider, path, label, enabled=True, windows=None):
+def new_row(provider, path, label, enabled=True, windows=None, alt_paths=None, acct=""):
     windows = windows or {}
     return {"provider": provider, "path": path, "label": label, "enabled": bool(enabled),
-            "w5h": bool(windows.get("5h", True)), "w7d": bool(windows.get("7d", True))}
+            "w5h": bool(windows.get("5h", True)), "w7d": bool(windows.get("7d", True)),
+            # Windows 판이 더한 필드(같은 계정의 다른 폴더·계정 해시) — macOS 화면엔 없지만 저장 때 보존
+            **acc.entry_extras({"alt_paths": alt_paths, "acct": acct})}
 
 
 def rows_from_settings(settings):
-    return [new_row(e["provider"], e["path"], e["label"], e["enabled"], e["windows"]) for e in settings["entries"]]
+    return [new_row(e["provider"], e["path"], e["label"], e["enabled"], e["windows"], e.get("alt_paths"), e.get("acct", ""))
+            for e in settings["entries"]]
 
 
 def form_from_settings(settings):
@@ -55,7 +60,10 @@ def form_from_settings(settings):
             "placement": settings["placement"], "overflow_policy": settings["overflow_policy"],
             "switch_indicator": settings["switch_indicator"], "language": settings["language"],
             "data_source": settings["data_source"], "official_hide_unsupported": settings["official_hide_unsupported"],
-            "max_width_pt": settings.get("max_width_pt", 0), "autostart": None}
+            "max_width_pt": settings.get("max_width_pt", 0), "autostart": None,
+            # macOS 화면이 다루지 않는 Windows 판 키 — 그대로 들고 있다가 form_to_settings 가 되돌려 쓴다
+            "_keep": {"bar": json.loads(json.dumps(settings.get("bar") or bm.DEFAULT_BAR)),
+                      "discovered": settings.get("discovered", [])}}
 
 
 def clamp_slide(v):
@@ -72,8 +80,14 @@ def form_to_settings(form, rows):
         p = get_provider(r["provider"])
         entries.append({"provider": r["provider"], "path": r["path"],
                         "label": (r["label"] or "").strip() or p.label(r["path"]),
-                        "enabled": bool(r["enabled"]), "windows": {"5h": bool(r["w5h"]), "7d": bool(r["w7d"])}})
+                        "enabled": bool(r["enabled"]), "windows": {"5h": bool(r["w5h"]), "7d": bool(r["w7d"])},
+                        **acc.entry_extras(r)})
     keys = {entry_key(e) for e in entries}
+    keep = form.get("_keep") or {}
+    bar = bm.drop_accounts(bm.sanitize_bar(keep.get("bar")), keys)
+    discovered = acc.sanitize_discovered(keep.get("discovered", []))
+    if discovered is not None:      # 목록에 있던 폴더는 «탐색한 적 있음» — 지운 계정을 Windows 가 다시 붙이지 않게 (None=이전 판 → Windows 가 이행)
+        discovered = sorted(set(discovered) | {f"{e['provider']}|{acc.norm(x)}" for e in entries for x in acc.entry_paths(e)})
     fixed = form.get("fixed_entry") or ""
     if fixed not in keys:
         fixed = next(iter(keys), "") if entries else ""
@@ -94,6 +108,8 @@ def form_to_settings(form, rows):
         "official_hide_unsupported": bool(form["official_hide_unsupported"]),
         "max_width_pt": max(0, min(2000, int(form.get("max_width_pt") or 0))),
         "seen_providers": [p.id for p in PROVIDERS],
+        "bar": bar,
+        "discovered": discovered,
     })
     return d
 

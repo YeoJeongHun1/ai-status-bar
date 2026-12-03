@@ -23,9 +23,30 @@ class Provider:
     usage_page = ""         # «사용량 페이지 열기» 링크
     supports_official = False
     help_key = ""           # «계정이 안 보여요?» 안내의 제공자 절 키
+    env_var = ""            # 계정 폴더를 지정하는 환경변수 (CLAUDE_CONFIG_DIR / CODEX_HOME)
+    cli_name = ""           # 공식 CLI 실행 파일 이름 («계정 추가»·«다시 로그인» 이 띄운다)
+    login_args = ()         # 공식 CLI 의 로그인 하위 명령 (--help 로 존재 확인한 것만)
+    home_dir_name = ""      # 환경변수 없이 CLI 가 쓰는 기본 폴더 (홈 아래 이름: .claude / .codex)
+
+    def is_default_dir(self, path):
+        """path 가 «환경변수 없이 CLI 가 쓰는 기본 폴더»(홈\\.claude · 홈\\.codex) 인가. 이때 로그인은 환경변수를 설정하지 않고 띄운다."""
+        import os
+        if not self.home_dir_name:
+            return False
+        home = os.path.join(os.path.expanduser("~"), self.home_dir_name)
+        return os.path.normcase(os.path.abspath(str(path))).rstrip("\\/") == os.path.normcase(os.path.abspath(home)).rstrip("\\/")
 
     def discover(self):                 # -> [config_dir, ...]
+        return [d for d, _src in self.discover_sources()]
+
+    def discover_sources(self):         # -> [(config_dir, source), ...]   source: "env" | "home" | "orca" | "keychain"
         return []
+
+    def identity(self, path):           # -> 같은 계정이면 같은 문자열 (토큰·이메일 아님). 모르면 None
+        return None
+
+    def token_expiry(self, path):       # -> datetime | None — 로컬 파일만 본다(네트워크·갱신 없음)
+        return None
 
     def label(self, path):              # -> 표시용 이름
         import os
@@ -48,10 +69,10 @@ def window_label(key):
     return key
 
 
-def color_for(pct):
-    if pct >= 80:
+def color_for(pct, warn=50, danger=80):
+    if pct >= danger:
         return (220, 50, 50)
-    if pct >= 50:
+    if pct >= warn:
         return (230, 170, 30)
     return (60, 180, 90)
 
