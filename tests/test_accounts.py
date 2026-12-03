@@ -269,17 +269,24 @@ def test_launch_login_never_uses_shell(monkeypatch):
     assert seen["kw"]["shell"] is False and isinstance(seen["argv"], list)
 
 
-def test_login_finished_detects_new_or_changed_file(tmp_path):
+def test_login_finished_needs_changed_file_and_valid_token(tmp_path):
     d = str(tmp_path)
     before = acc.cred_stamp(CLAUDE, d)
     assert before is None and not acc.login_finished(CLAUDE, d, before)
-    p = tmp_path / ".credentials.json"
-    p.write_text("{}")
-    assert acc.login_finished(CLAUDE, d, before)
+    claude_dir(d, expires=PAST)                                       # 파일은 생겼지만 토큰이 만료 — 아직 성공 아님
+    assert not acc.login_finished(CLAUDE, d, before)
     stamp = acc.cred_stamp(CLAUDE, d)
-    assert not acc.login_finished(CLAUDE, d, stamp)
-    os.utime(p, (stamp + 5, stamp + 5))
+    st = os.stat(os.path.join(d, ".credentials.json"))
+    os.utime(os.path.join(d, ".credentials.json"), ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+    assert not acc.login_finished(CLAUDE, d, stamp)                   # 수정 시각만 바뀐 만료 토큰 — 성공 아님
+    claude_dir(d, expires=FAR)                                        # 새 토큰이 들어옴
     assert acc.login_finished(CLAUDE, d, stamp)
+    assert not acc.login_finished(CLAUDE, d, acc.cred_stamp(CLAUDE, d))   # 그대로면 아님
+    cx = str(tmp_path / "cx")
+    codex_dir(cx, exp=946684800)
+    assert not acc.login_finished(CODEX, cx, None)
+    codex_dir(cx, exp=4102444800)
+    assert acc.login_finished(CODEX, cx, None)
 
 
 # ---------- 사용량 캐시 ----------
@@ -319,3 +326,180 @@ def test_entry_extras_and_discovered_sanitize():
     assert acc.entry_extras({"alt_paths": ["a", 3, ""], "acct": "XYZ"}) == {"alt_paths": ["a"], "acct": ""}
     assert acc.entry_extras({"alt_paths": "a", "acct": "0123abcd"}) == {"alt_paths": [], "acct": "0123abcd"}
     assert acc.sanitize_discovered(None) is None and acc.sanitize_discovered(["a", 1]) == ["a"]
+
+
+# ---------- 리뷰 수정 (02ecda3) ----------
+
+def test_codex_identity_none_without_user_claim(home):
+    """사람(user id) 클레임이 없으면 None — 워크스페이스(account_id)만으로 두 사람을 합치지 않는다."""
+    def no_user(path, ws):
+        os.makedirs(path, exist_ok=True)
+        tok = _jwt({"exp": 4102444800, "https://api.openai.com/auth": {"chatgpt_plan_type": "team"}})
+        with open(os.path.join(path, "auth.json"), "w", encoding="utf-8") as f:
+            json.dump({"tokens": {"account_id": ws, "access_token": tok, "id_token": tok}}, f)
+        return str(path)
+    a = no_user(home / "home" / ".codex", "ws-team")
+    b = no_user(home / "home" / ".codex-b", "ws-team")
+    assert CODEX.identity(a) is None and acc.acct_id(CODEX, a) == ""
+    entries = []
+    assert acc.add_found(entries, CODEX, a)[0] == "added"
+    assert acc.add_found(entries, CODEX, b)[0] == "added"           # 합치지 않는다
+    assert len(entries) == 2
+
+
+def test_usable_paths_drop_folder_switched_to_other_account(home):
+    a = claude_dir(home / "a", account="acc-1")
+    a2 = claude_dir(home / "a2", account="acc-1", expires=FAR - 1000)
+    e = acc.new_entry(CLAUDE, a, acc.acct_id(CLAUDE, a))
+    e["alt_paths"] = [a2]
+    assert acc.usable_paths(CLAUDE, e["acct"], acc.entry_paths(e)) == [a, a2]
+    claude_dir(a, account="acc-OTHER")                               # 같은 폴더에서 다른 계정으로 로그인
+    assert acc.usable_paths(CLAUDE, e["acct"], acc.entry_paths(e)) == [a2]
+    assert acc.foreign_paths(CLAUDE, e) == [a]
+    unknown = str(home / "unknown")
+    os.makedirs(unknown)                                             # 계정을 알 수 없는 폴더는 빼지 않는다
+    assert acc.usable_paths(CLAUDE, e["acct"], [a, unknown]) == [unknown]
+    claude_dir(a2, account="acc-OTHER")
+    assert acc.usable_paths(CLAUDE, e["acct"], acc.entry_paths(e)) == []
+    assert acc.usable_paths(CLAUDE, "", [a, a2]) == [a, a2]          # 항목 계정을 모르면 그대로
+    units = acc.fetch_units([e], lambda x: x["path"])
+    assert units[0]["acct"] == e["acct"]
+
+
+def test_reconcile_primary_switch_adopts_new_account_and_detaches_old_alt(home):
+    a = claude_dir(home / "a", account="acc-1")
+    a2 = claude_dir(home / "a2", account="acc-1")
+    other = claude_dir(home / "o", account="acc-9")
+    entries = []
+    acc.add_found(entries, CLAUDE, a)
+    acc.add_found(entries, CLAUDE, a2)
+    acc.add_found(entries, CLAUDE, other)
+    e, old = entries[0], entries[0]["acct"]
+    assert e["alt_paths"] == [a2]
+    claude_dir(a, account="acc-2", email="new@example.invalid")
+    assert acc.reconcile(entries, [CLAUDE, CODEX], only={acc.norm(other)}) == ([], [])   # 다른 폴더만 보면 그대로
+    assert e["acct"] == old
+    adopted, detached = acc.reconcile(entries, [CLAUDE, CODEX], only={acc.norm(a)})
+    assert adopted == [e] and e["acct"] == acc.acct_id(CLAUDE, a) != old
+    assert detached == [(CLAUDE, a2)] and e["alt_paths"] == []
+    st, back = acc.add_found(entries, CLAUDE, a2)                    # 떼어 낸 폴더는 이전 계정의 새 항목으로
+    assert st == "added" and back["acct"] == old
+
+
+def test_reconcile_alt_switch_detaches_only_that_folder(home):
+    a = claude_dir(home / "a", account="acc-1")
+    a2 = claude_dir(home / "a2", account="acc-1")
+    b = claude_dir(home / "b", account="acc-2")
+    entries = []
+    for d in (a, a2, b):
+        acc.add_found(entries, CLAUDE, d)
+    claude_dir(a2, account="acc-2")
+    adopted, detached = acc.reconcile(entries, [CLAUDE])
+    assert adopted == [] and detached == [(CLAUDE, a2)]
+    assert acc.add_found(entries, CLAUDE, a2)[0] == "attached" and entries[1]["alt_paths"] == [a2]
+
+
+def test_cache_key_includes_account(tmp_path):
+    k = r"claude_code|C:\\x"
+    u = {"windows": [{"key": "5h", "pct": 1.0, "resets_at": None}], "scoped": [], "fetched_at": datetime(2026, 12, 3, 10)}
+    path = acc.cache_path(str(tmp_path))
+    acc.save_cache(path, {k: u}, {k: "aaaa"})
+    back = acc.load_cache(path)
+    assert acc.cache_key(k, "aaaa") in back
+    assert acc.cache_key(k, "bbbb") not in back and acc.cache_key(k) not in back   # 같은 폴더의 다른 계정은 못 읽는다
+
+
+def test_login_spec_default_dir_drops_env_var(home, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / "inherited"))   # 앱이 물려받은 값 (예: Orca 터미널)
+    monkeypatch.setenv("CODEX_HOME", str(home / "inherited-codex"))
+    w = lambda name: "cli.exe"   # noqa: E731
+    default = os.path.join(str(home / "home"), ".claude")
+    spec = acc.login_spec(CLAUDE, default, which=w, platform="win32")
+    assert "CLAUDE_CONFIG_DIR" not in spec["env"]
+    spec = acc.login_spec(CLAUDE, default.upper() + "\\", which=w, platform="win32")   # 대소문자·끝 구분자 무시
+    assert "CLAUDE_CONFIG_DIR" not in spec["env"]
+    cx = acc.login_spec(CODEX, os.path.join(str(home / "home"), ".codex"), which=w, platform="win32")
+    assert "CODEX_HOME" not in cx["env"]
+    other = str(home / "home" / ".claude-b")
+    assert acc.login_spec(CLAUDE, other, which=w, platform="win32")["env"]["CLAUDE_CONFIG_DIR"] == other
+
+
+def test_manual_login_command_quotes_for_powershell(home):
+    cmd = acc.manual_login_command(CLAUDE, r"C:\it's $HOME `x" + '"y')
+    assert cmd == "$env:CLAUDE_CONFIG_DIR = 'C:\\it''s $HOME `x\"y'; claude auth login"
+    d = acc.manual_login_command(CLAUDE, os.path.join(str(home / "home"), ".claude"))
+    assert "$env:CLAUDE_CONFIG_DIR =" not in d and d.endswith("claude auth login") and "Remove-Item Env:CLAUDE_CONFIG_DIR" in d
+    assert acc.manual_login_command(CODEX, os.path.join(str(home / "home"), ".codex")).endswith("; codex login")
+
+
+def _junction(target, link):
+    _winapi = pytest.importorskip("_winapi")
+    try:
+        _winapi.CreateJunction(str(target), str(link))
+    except Exception as e:
+        pytest.skip(f"junction not available: {e}")
+
+
+def test_managed_guard_rejects_linked_accounts_or_config_dir(tmp_path):
+    real = tmp_path / "real-accounts"
+    victim = real / "claude-20261203-090000"
+    victim.mkdir(parents=True)
+    (victim / "keep.txt").write_text("x")
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    _junction(real, acc.accounts_dir(str(cfg)))                      # accounts 폴더 자체가 정션
+    try:
+        p = os.path.join(acc.accounts_dir(str(cfg)), "claude-20261203-090000")
+        assert os.path.isdir(p) and not acc.is_managed(p, str(cfg))
+        with pytest.raises(ValueError):
+            acc.remove_managed(p, str(cfg))
+    finally:
+        os.rmdir(acc.accounts_dir(str(cfg)))
+    real_cfg = tmp_path / "real-cfg"
+    v2 = real_cfg / "accounts" / "claude-x"
+    v2.mkdir(parents=True)
+    (v2 / "keep.txt").write_text("x")
+    cfg_link = tmp_path / "cfg-link"
+    _junction(real_cfg, cfg_link)                                    # 설정 폴더가 정션
+    try:
+        p = os.path.join(str(cfg_link), "accounts", "claude-x")
+        assert not acc.is_managed(p, str(cfg_link))
+        with pytest.raises(ValueError):
+            acc.remove_managed(p, str(cfg_link))
+    finally:
+        os.rmdir(cfg_link)
+    assert (victim / "keep.txt").exists() and (v2 / "keep.txt").exists()
+
+
+def test_remove_managed_rechecks_right_before_rmtree(tmp_path):
+    cfg = tmp_path / "cfg"
+    d = acc.make_managed_dir(str(cfg), CLAUDE)
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    (target / "keep.txt").write_text("x")
+
+    def swap():                                                      # 검사 뒤에 폴더가 정션으로 바뀐 상황
+        os.rmdir(d)
+        _junction(target, d)
+    try:
+        with pytest.raises(ValueError):
+            acc.remove_managed(d, str(cfg), _before_rmtree=swap)
+        assert (target / "keep.txt").exists()
+    finally:
+        if os.path.lexists(d):
+            os.rmdir(d)
+
+
+def test_remove_managed_reports_failure(tmp_path):
+    if os.name != "nt":
+        pytest.skip("열린 파일 삭제 실패는 Windows 동작")
+    cfg = tmp_path / "cfg"
+    d = acc.make_managed_dir(str(cfg), CLAUDE)
+    f = open(os.path.join(d, "locked.txt"), "w")
+    try:
+        with pytest.raises(OSError):
+            acc.remove_managed(d, str(cfg))                          # 다 못 지우면 삼키지 않고 오류
+    finally:
+        f.close()
+    acc.remove_managed(d, str(cfg))
+    assert not os.path.exists(d)

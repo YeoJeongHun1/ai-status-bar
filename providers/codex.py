@@ -39,6 +39,7 @@ class Codex(Provider):
     env_var = "CODEX_HOME"
     cli_name = "codex"
     login_args = ("login",)             # `codex login --help` 로 확인 (codex-cli 0.170)
+    home_dir_name = ".codex"
 
     def discover_sources(self):
         """CODEX_HOME + 홈의 .codex* 중 auth.json 이 있는 것. (Orca 의 Codex 다계정 위치는 확인되지 않아 보지 않는다)"""
@@ -62,7 +63,7 @@ class Codex(Provider):
 
     def identity(self, path):
         """같은 계정 판별 — tokens.account_id(워크스페이스) + JWT 의 chatgpt_user_id(사람). 팀 워크스페이스는 account_id 를
-        여러 사람이 공유하므로 둘을 함께 본다. 모르면 None."""
+        여러 사람이 공유하므로 둘을 함께 본다. 사람(user id) 클레임이 없으면 None — 워크스페이스만으로는 합치지 않는다."""
         try:
             tok = _tokens(path)
         except Exception:
@@ -75,7 +76,7 @@ class Codex(Provider):
             acc = acc or a.get("chatgpt_account_id")
             if user:
                 break
-        return f"{acc or ''}|{user or ''}" if (acc or user) else None
+        return f"{acc or ''}|{user}" if user else None
 
     def token_expiry(self, path):
         try:

@@ -26,6 +26,15 @@ class Provider:
     env_var = ""            # 계정 폴더를 지정하는 환경변수 (CLAUDE_CONFIG_DIR / CODEX_HOME)
     cli_name = ""           # 공식 CLI 실행 파일 이름 («계정 추가»·«다시 로그인» 이 띄운다)
     login_args = ()         # 공식 CLI 의 로그인 하위 명령 (--help 로 존재 확인한 것만)
+    home_dir_name = ""      # 환경변수 없이 CLI 가 쓰는 기본 폴더 (홈 아래 이름: .claude / .codex)
+
+    def is_default_dir(self, path):
+        """path 가 «환경변수 없이 CLI 가 쓰는 기본 폴더»(홈\\.claude · 홈\\.codex) 인가. 이때 로그인은 환경변수를 설정하지 않고 띄운다."""
+        import os
+        if not self.home_dir_name:
+            return False
+        home = os.path.join(os.path.expanduser("~"), self.home_dir_name)
+        return os.path.normcase(os.path.abspath(str(path))).rstrip("\\/") == os.path.normcase(os.path.abspath(home)).rstrip("\\/")
 
     def discover(self):                 # -> [config_dir, ...]
         return [d for d, _src in self.discover_sources()]

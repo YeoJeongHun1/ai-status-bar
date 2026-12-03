@@ -243,3 +243,17 @@ def test_legacy_fonts_kept_for_one_or_two_lines():
     assert bm.line_slots(48, 2, 1.0, 100)["big"] == 11 and bm.line_slots(48, 2, 1.0, 100)["small"] == 9
     assert bm.slot_ys(48, 2) == [13, 34]
     assert bm.line_slots(48, 3, 1.0, 100)["big"] < 0        # 3줄은 px 로 맞춘다
+
+
+@pytest.mark.parametrize("text", ["{account.x}", "{account[0]}", "{0}", "{}", "{metric!r}", "{service:>{x}}", "}{", "{{metric}}"])
+def test_line_text_never_raises_on_user_text(text):
+    """사용자가 넣은 줄 글자가 무엇이든 예외 없이 글자로 — str.format 을 쓰던 판은 {account.x} 에서 바 그리기가 멈췄다."""
+    out = bm.line_text(bm.new_line("k", "7d", text), A, "Claude", "7d")
+    assert isinstance(out, str)
+
+
+def test_line_text_replaces_only_three_tokens_once():
+    e = dict(A, label="{metric}")                                   # 라벨 안의 토큰은 다시 바꾸지 않는다
+    assert bm.line_text(bm.new_line("k", "7d", "{account}/{service}/{metric} {account.x}"), e, "Claude", "7d") == \
+        "{metric}/Claude/7d {account.x}"
+    assert bm.line_text(bm.new_line("k", "7d", "{{metric}}"), A, "Claude", "7d") == "{7d}"

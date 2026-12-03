@@ -358,11 +358,21 @@ def resolve_auto(e, d, ctx):
 
 
 def line_text(ln, e, short, metric_shown):
-    text = ln.get("text") or "{metric}"
-    try:
-        return text.format(account=e["label"], service=short, metric=metric_shown)
-    except (KeyError, IndexError, ValueError):
-        return text
+    """줄 글자: {account}·{service}·{metric} 세 토큰만 그대로 바꾼다. str.format 은 쓰지 않는다
+    ({account.x}·{0}·{} 같은 입력이 예외를 내 바 그리기가 멈추지 않게). 그 밖의 중괄호는 글자 그대로 둔다."""
+    text = str(ln.get("text") or "{metric}")
+    out, i = [], 0
+    subs = {"{account}": str(e.get("label") or ""), "{service}": str(short or ""), "{metric}": str(metric_shown or "")}
+    while i < len(text):
+        for tok, val in subs.items():
+            if text.startswith(tok, i):
+                out.append(val)
+                i += len(tok)
+                break
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
 
 
 def resolve_custom(blk, ctx):

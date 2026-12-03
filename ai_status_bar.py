@@ -771,43 +771,70 @@ class StatusBar:
     def refresh_async(self, manual=False):
         """조회를 백그라운드에서 한 번. 이미 도는 중이면 무시(인플라이트 락), 수동 요청은 10초 디바운스.
         바 클릭 연타·메뉴 연타가 계정 수만큼 인증 요청으로 번지지 않게."""
+        if threading.current_thread() is not threading.main_thread():   # 스냅샷은 메인 스레드에서만 뜬다
+            self.call_soon(lambda: self.refresh_async(manual))
+            return False
         if manual and not self.debounce.allow():
             return False
         if self._refresh_lock.locked():
             return False
-        threading.Thread(target=self._refresh, daemon=True).start()
+        threading.Thread(target=self._refresh, args=(self.refresh_job(),), daemon=True).start()
         return True
 
-    def _refresh(self):
-        """폴링 스레드. **저장된 설정(self.settings)만** 읽는다 — 설정 창 미리보기의 임시 오버라이드(_ov)는 절대 보지 않는다.
-        공식 모드는 네트워크 코드를 한 줄도 타지 않는다 (fetch 미호출). 결과 반영은 메인 스레드(after_refresh)에서.
-        같은 계정을 가리키는 항목이 여럿이어도 요청은 한 번(accounts.fetch_units), 계정 사이엔 FETCH_PACE_SEC 쉰다.
-        한 계정의 폴더가 여럿이면 토큰이 아직 유효한 폴더로 조회한다 — 토큰은 갱신하지 않는다."""
+    def refresh_job(self):
+        """메인 스레드에서 뜨는 조회 스냅샷 — 스레드는 이것만 만지고 self.data·self.settings·캐시 파일은 건드리지 않는다.
+        **저장된 설정(self.settings)만** 본다 — 설정 창 미리보기의 임시 오버라이드(_ov)는 절대 보지 않는다."""
+        entries = [dict(e, alt_paths=list(e.get("alt_paths") or [])) for e in enabled_entries_of(self.settings)]
+        return {"official": self.settings["data_source"] == "official",
+                "entries": entries,
+                "units": acc.fetch_units(entries, entry_key),
+                "accts": {entry_key(e): e.get("acct") or "" for e in entries},
+                "data": {k: dict(v) for k, v in self.data.items()}}
+
+    @staticmethod
+    def fetch_unit(u, official):
+        """조회 단위 하나. 다른 계정으로 바뀐 폴더는 빼고(accounts.usable_paths) 고른다 — 다른 계정의 사용량이 섞이지 않게.
+        한 계정의 폴더가 여럿이면 토큰이 아직 유효한 폴더로 — 토큰은 갱신하지 않는다."""
+        p = get_provider(u["provider"])
+        paths = acc.usable_paths(p, u.get("acct") or "", u["paths"])
+        if not paths:
+            raise RuntimeError("err_account_changed")
+        if official:
+            return read_official_any(p, paths)
+        return p.fetch(acc.pick_folder(p, paths)), None
+
+    def _refresh(self, job):
+        """폴링 스레드. job(refresh_job 스냅샷)의 사본에만 쓴다. 결과 반영·캐시 저장은 메인 스레드(apply_refresh)에서.
+        공식 모드는 네트워크 코드를 한 줄도 타지 않는다 (fetch 미호출).
+        같은 계정을 가리키는 항목이 여럿이어도 요청은 한 번(accounts.fetch_units), 계정 사이엔 FETCH_PACE_SEC 쉰다."""
         if not self._refresh_lock.acquire(blocking=False):
             return
+        ok = False
         try:
-            settings = self.settings
-            official = settings["data_source"] == "official"
-            entries = list(enabled_entries_of(settings))
-            units = acc.fetch_units(entries, entry_key)
-
-            def fetch(u):
-                p = get_provider(u["provider"])
-                if official:
-                    return read_official_any(p, u["paths"])
-                return p.fetch(acc.pick_folder(p, u["paths"])), None
-
+            official = job["official"]
             pace = None if official else (lambda: time.sleep(FETCH_PACE_SEC))
-            polling.run_refresh(units, fetch, self.data, self.backoff, key_of=lambda u: u["key"], pace=pace)
-            for u in units:                                  # 같은 계정의 다른 항목은 같은 값을 본다
-                for k in u["entry_keys"][1:]:
-                    self.data[k] = self.data[u["key"]]
-            self.save_usage_cache(entries)
+            polling.run_refresh(job["units"], lambda u: self.fetch_unit(u, official), job["data"], self.backoff,
+                                key_of=lambda u: u["key"], pace=pace)
+            ok = True
         except Exception as ex:
             applog.warn("_refresh", ex)
         finally:
             self._refresh_lock.release()
-        self.call_soon(self.after_refresh)
+        self.call_soon(lambda: self.apply_refresh(job) if ok else self.after_refresh())
+
+    def apply_refresh(self, job):
+        """메인 스레드: 스레드가 채운 값을 self.data 에 옮기고 캐시를 쓴다.
+        조회하는 동안 지워졌거나 계정이 바뀐(reconcile) 항목에는 옮기지 않는다 — 이전 계정의 값이 새 계정에 붙지 않게."""
+        now = {entry_key(e): e.get("acct") or "" for e in self.settings["entries"]}
+        for u in job["units"]:
+            d = job["data"].get(u["key"])
+            if d is None:
+                continue
+            for k in u["entry_keys"]:                    # 같은 계정의 다른 항목은 같은 값을 본다
+                if k in now and now[k] == job["accts"].get(k, ""):
+                    self.data[k] = dict(d)
+        self.save_usage_cache(self.settings["entries"])
+        self.after_refresh()
 
     # --- 마지막 성공 값 캐시 (accounts.py: 수치·리셋 시각·모델명·시각만) ---
     def load_usage_cache(self):
@@ -817,19 +844,21 @@ class StatusBar:
             applog.warn("load_usage_cache", e)
             return
         for e in self.settings["entries"]:
-            u = cached.get(acc.cache_key(entry_key(e)))
+            u = cached.get(acc.cache_key(entry_key(e), e.get("acct") or ""))   # 계정이 바뀐 폴더의 이전 값은 안 읽힌다
             if u:
                 self.data[entry_key(e)] = {"usage": u, "error": None, "last_ok": u["fetched_at"], "saved_at": None, "next_try": None}
 
     def save_usage_cache(self, entries):
-        """새로 성공한 값이 있을 때만 쓴다 (지금 목록에 있는 항목만 — 지운 계정의 값은 남기지 않는다)."""
+        """새로 성공한 값이 있을 때만 쓴다 (지금 목록에 있는 항목만 — 지운 계정의 값은 남기지 않는다).
+        메인 스레드에서만 부른다 (usage.json.tmp 를 두 스레드가 같이 쓰지 않게). 키에 계정 해시가 들어간다."""
         usages = {entry_key(e): (self.data.get(entry_key(e)) or {}).get("usage") for e in self.settings["entries"]}
         usages = {k: u for k, u in usages.items() if u}
-        sig = tuple(sorted((k, str(u.get("fetched_at"))) for k, u in usages.items()))
+        accts = {entry_key(e): e.get("acct") or "" for e in self.settings["entries"]}
+        sig = tuple(sorted((k, accts.get(k, ""), str(u.get("fetched_at"))) for k, u in usages.items()))
         if sig == self._cache_sig:
             return
         try:
-            acc.save_cache(acc.cache_path(CONFIG_DIR), usages)
+            acc.save_cache(acc.cache_path(CONFIG_DIR), usages, accts)
             self._cache_sig = sig
         except Exception as e:
             applog.warn("save_usage_cache", e)
@@ -1300,13 +1329,17 @@ class StatusBar:
         c.tag_raise(tid)
         return x + tw + 2 * self.px(pad)
 
-    RELOGIN_ERRORS = ("err_token_expired", "err_codex_401", "err_no_token", "err_401")
+    RELOGIN_ERRORS = ("err_token_expired", "err_codex_401", "err_no_token", "err_401", "err_account_changed")
 
     def entry_info(self, e):
-        """항목의 연결 정보 — 같은 계정의 여러 폴더 중 지금 조회에 쓰는 폴더 기준."""
+        """항목의 연결 정보 — 같은 계정의 여러 폴더 중 지금 조회에 쓰는 폴더 기준.
+        다른 계정으로 바뀐 폴더는 보지 않는다. 남는 폴더가 없으면 «err_account_changed» (연결 안 됨)."""
         p = get_provider(e["provider"])
         try:
-            return p.info(acc.pick_folder(p, acc.entry_paths(e)))
+            paths = acc.usable_paths(p, e.get("acct") or "", acc.entry_paths(e))
+            if not paths:
+                return {"connected": False, "plan": None, "expires_at": None, "reason": "err_account_changed", "path": e["path"]}
+            return p.info(acc.pick_folder(p, paths))
         except Exception:
             return {"connected": False, "plan": None, "expires_at": None, "reason": "", "path": e["path"]}
 
@@ -1378,7 +1411,9 @@ class StatusBar:
             rows += 1
         relogin_err = bool(d.get("error") and str(d["error"]).split(" ")[0] in self.RELOGIN_ERRORS and p.login_args)
         if relogin_err:
-            c.create_text(pad, y, text="⚠ " + t("tt_relogin_hint"), fill="#e0a030", font=self.font(8), anchor="w")
+            changed = str(d["error"]).split(" ")[0] == "err_account_changed"
+            c.create_text(pad, y, text="⚠ " + t("tt_account_changed_hint" if changed else "tt_relogin_hint"),
+                          fill="#e0a030", font=self.font(8), anchor="w")
             y += line
             rows += 1
         # 마지막 줄: 플랜 칩 + 조회/오류/공식
@@ -1534,12 +1569,16 @@ class StatusBar:
 
     # --- 미리보기 ---
     def preview_data(self, entries):
-        """실제 값이 있으면 실제, 없으면 예시값."""
+        """실제 값이 있으면 실제, 없으면 예시값. 폼에서 다른 계정을 따르게 된 행(«다시 탐색»·«다시 로그인», 저장 전)은
+        저장된 계정의 값을 쓰지 않는다 — 이전 계정의 값이 새 라벨로 보이지 않게."""
         out = {}
         now = datetime.now()
+        saved_acct = {entry_key(e): e.get("acct") or "" for e in self.settings["entries"]}
         for e in entries:
             k = entry_key(e)
             real = self.data.get(k) or {}
+            if k in saved_acct and saved_acct[k] and (e.get("acct") or "") != saved_acct[k]:
+                real = {}
             if real.get("usage"):
                 out[k] = {"usage": real["usage"], "error": None, "saved_at": None}
                 continue
@@ -1801,6 +1840,9 @@ class StatusBar:
                 tags.append(t("tag_more_folders", n=len(acc.entry_paths(r)) - 1))
             if i in dup:
                 tags.append(t("tag_same_account"))
+            foreign = acc.foreign_paths(p, r)              # 다른 계정으로 바뀐 폴더 — «다시 탐색»·«다시 로그인» 이 확정한다
+            if foreign:
+                tags.append(t("tag_account_changed", n=len(foreign)))
             col, txt, expired = self.row_status(r)
             relogin = expired and bool(p.login_args) and sys.platform == "win32"
             path_txt = short_path(r["path"]) + (f"   [{' · '.join(tags)}]" if tags else "")
@@ -2164,17 +2206,89 @@ class StatusBar:
             ents = [dict(e) for e in self.LAYOUT_SAMPLE]
             data = self.layout_sample_data(ents)
         short = lambda e: get_provider(e["provider"]).short
+        mixed = self.interleave_by_service(ents)
         for name, card, cv in self.layout_cards:
             pb = bm.preset_bar(name, ents, entry_key, short, S["bar"]["look"])
-            S2 = dict(S)
-            S2["bar"] = pb
-            S2["display_mode"] = "all"
+            # 서비스별 묶음 프리셋은 같은 서비스의 계정 여럿(한 블록에 여러 줄)이 보여야 모양이 드러난다
+            order = sorted(ents, key=lambda e: [x["provider"] for x in ents].index(e["provider"])) \
+                if name in ("service_weekly", "session") else mixed
             try:
-                self.render_preview(cv, S2, int(cv["height"]), entries=ents, data=data)
+                self.draw_layout_card(cv, S, name, ents, order, pb, data)
             except Exception as e:
                 applog.warn("layout_card", e)
             on = bool(S["entries"]) and bm.same_layout(S["bar"], pb)
             card.configure(highlightbackground="#3b82f6" if on else "#d0d0d0", highlightthickness=2 if on else 1)
+
+    CARD_MIN_SHRINK = 0.65                              # 프리셋 카드 그림을 이보다 더 줄여야 하면 계정 수를 줄여 그린다
+
+    @staticmethod
+    def card_bar(bar):
+        """카드 그림용으로 좁힌 사본 — 구조(블록·줄)는 그대로, 막대를 짧게 하고 리셋 시각은 뺀다 (실제 모양은 맨 위 미리보기)."""
+        b = json.loads(json.dumps(bar))
+        b["look"]["bar_w"] = min(b["look"].get("bar_w", 90), 44)
+        for blk in b.get("blocks") or []:
+            for ln in blk.get("lines") or []:
+                ln.setdefault("show", {})["reset"] = False
+        return b
+
+    @staticmethod
+    def interleave_by_service(ents):
+        """서비스를 번갈아 (Claude1, Codex1, Claude2, …) — 계정 몇 개만 그릴 때도 여러 서비스가 보이게."""
+        groups = {}
+        for e in ents:
+            groups.setdefault(e["provider"], []).append(e)
+        out, i = [], 0
+        while len(out) < len(ents):
+            for g in groups.values():
+                if i < len(g):
+                    out.append(g[i])
+            i += 1
+        return out
+
+    def draw_layout_card(self, cv, S, name, ents, order, pb, data):
+        """프리셋 카드 그림 하나 — 카드 폭 안에 다 들어가게. 모든 계정을 그려 보고, 많이 줄여야 하면 앞쪽 계정 몇 개만 그리고
+        오른쪽에 «+N». 그래도 넘치면 같은 비율로 줄인다 (render_fit). 오른쪽이 잘리지 않는다."""
+        W, H = int(cv["width"]), int(cv["height"])
+        short = lambda e: get_provider(e["provider"]).short
+        for k in range(len(order), 0, -1):
+            sub = ents if k == len(order) else order[:k]
+            bar = pb if k == len(order) else bm.preset_bar(name, sub, entry_key, short, S["bar"]["look"])
+            bar = self.card_bar(bar)
+            S2 = dict(S, bar=bar, display_mode="all")
+            room = W if k == len(order) else W - self.px(26)
+            need = self.render_preview(cv, S2, H, entries=sub, data=data)
+            if need * self.CARD_MIN_SHRINK <= room or k == 1:
+                if need > room:
+                    self.render_fit(cv, S2, H, room, entries=sub, data=data)
+                if k < len(order):
+                    cv.create_text(W - self.px(4), H // 2, text=f"+{len(order) - k}", fill="#a0a0a0",
+                                   font=self.font(9, True), anchor="e")
+                return k
+        return 0
+
+    def render_fit(self, canvas, settings, height, width, **kw):
+        """프리셋 카드 그림: 실제 크기로 그려 보고 폭이 넘치면 전체(글자·막대·간격)를 같은 비율로 줄여 다시 그린다 — 오른쪽이 잘리지 않게.
+        글자는 픽셀 크기(음수)로 지정해 비율대로 줄고, 줄인 그림은 세로 가운데에 둔다."""
+        need = self.render_preview(canvas, settings, height, **kw)
+        if need <= width:
+            return need
+        scale0 = self.scale
+        f = 1.0
+        try:
+            self.font = lambda size, bold=False: ("Segoe UI Semibold" if bold else "Segoe UI",    # 음수 = 이미 px (line_slots)
+                                                  size if size < 0 else -max(4, round(size * self.scale * 96 / 72)))
+            for _ in range(4):                          # 글자 폭은 정확히 비례하지 않으니 맞을 때까지 몇 번 더 줄인다
+                f *= (width - self.px(2)) / max(need, 1)
+                self.scale = scale0 * f
+                hh = max(8, int(height * f))
+                need = self.render_preview(canvas, settings, hh, **kw)
+                if need <= width:
+                    break
+            canvas.move("all", 0, (height - hh) // 2)
+        finally:
+            self.scale = scale0
+            self.__dict__.pop("font", None)
+        return need
 
     def refresh_fixed_combo(self):
         if not getattr(self, "fixed_combo", None) or not self.fixed_combo.winfo_exists():
@@ -2419,7 +2533,9 @@ class StatusBar:
         return get_provider(v.get()) if result["ok"] else None
 
     def rescan(self):
-        """«다시 탐색» — 사용자가 누른 것이므로 전에 지운 계정도 다시 붙인다. 같은 계정의 폴더는 그 항목에 붙인다."""
+        """«다시 탐색» — 사용자가 누른 것이므로 전에 지운 계정도 다시 붙인다. 같은 계정의 폴더는 그 항목에 붙인다.
+        폴더의 로그인 계정이 바뀐 것도 여기서 확정한다(reconcile_rows)."""
+        changed = self.reconcile_rows()
         added = attached = 0
         for p in discovery_providers():
             try:
@@ -2434,7 +2550,38 @@ class StatusBar:
         msg = t("rescan_found", n=added) if added else t("rescan_none")
         if attached:
             msg += "  " + t("rescan_attached", n=attached)
+        if changed:
+            msg += "  " + t("account_changed_applied", n=changed)
         self.rescan_label.configure(text=msg)
+
+    def reconcile_rows(self, only=None):
+        """설정 창 목록에서 폴더의 계정 바뀜을 확정 (accounts.reconcile). 바뀐 폴더 수.
+        주 폴더가 다른 계정이 된 행은 그 계정을 따른다 — 라벨은 새 계정 이름으로, 값은 비운다(«저장» 하면 반영).
+        다른 계정이 된 다른 폴더는 떼어 그 계정의 행에 붙이거나 새 행으로."""
+        adopted, detached = acc.reconcile(self.rows, PROVIDERS, only=only)
+        for r in adopted:                               # 이전 값은 «저장» 때 버린다 (apply_settings → forget_entry_data)
+            r["label"].set(get_provider(r["provider"]).label(r["path"]))
+        for p, d in detached:
+            self.add_found_row(p, d)
+        return len(adopted) + len(detached)
+
+    def reconcile_saved(self, only):
+        """저장된 설정에서 같은 확정 (설정 창이 닫혀 있을 때의 «다시 로그인» 성공). 바뀐 폴더 수."""
+        adopted, detached = acc.reconcile(self.settings["entries"], PROVIDERS, only=only)
+        for e in adopted:
+            e["label"] = get_provider(e["provider"]).label(e["path"])
+            self.forget_entry_data(entry_key(e))
+        for p, d in detached:
+            acc.add_found(self.settings["entries"], p, d)
+        if adopted or detached:
+            save_settings(self.settings)
+        return len(adopted) + len(detached)
+
+    def forget_entry_data(self, key):
+        """계정이 바뀐 항목의 이전 값·백오프를 버린다 (새 계정의 값은 다음 조회에서)."""
+        self.data.pop(key, None)
+        self.backoff.ok(key)
+        self._cache_sig = None
 
     # --- «계정 추가» · «다시 로그인» : 공식 CLI 로그인을 새 터미널에서 (앱은 자격증명을 다루지 않는다) ---
     def add_account(self):
@@ -2460,8 +2607,9 @@ class StatusBar:
         p = get_provider(r["provider"])
         folder = r["path"]
         note = t("relogin_orca_note") if (p.id == "claude_code" and cc.orca_profile_id(folder)) else ""
-        if not messagebox.askokcancel(APP_TITLE, t("relogin_confirm", name=p.name, label=r["label"].get(), dir=folder,
-                                                   cmd=f"{p.cli_name} {' '.join(p.login_args)}", var=p.env_var) + note,
+        how = t("login_how_default", var=p.env_var, dir=folder) if p.is_default_dir(folder) else f"{p.env_var}={folder}"
+        if not messagebox.askokcancel(APP_TITLE, t("relogin_confirm", name=p.name, label=r["label"].get(), how=how,
+                                                   cmd=f"{p.cli_name} {' '.join(p.login_args)}") + note,
                                       parent=self.settings_win):
             return
         self.start_login(p, folder, new=False)
@@ -2497,7 +2645,8 @@ class StatusBar:
             applog.warn("cleanup_empty_managed", e)
 
     def watch_login(self, job):
-        """로그인 파일이 생기거나 바뀌면 성공(한 박자 더 기다려 계정 정보 파일까지 쓰이게), 터미널이 먼저 닫히면 중단."""
+        """로그인 파일이 생기거나 바뀌었고 그 안의 토큰이 아직 유효하면 성공 (accounts.login_finished — 수정 시각만으로 판정하지 않는다).
+        한 박자 더 기다려 계정 정보 파일까지 쓰이게. 터미널이 먼저 닫히면 중단."""
         p, folder = job["p"], job["folder"]
         if job not in self.logins:
             return
@@ -2534,7 +2683,15 @@ class StatusBar:
                 save_settings(self.settings)
             msg = t("login_attached", label=label) if st == "attached" else t("login_added", name=p.name, label=label)
         else:
+            # 같은 폴더에 다른 계정으로 들어갔을 수 있다 — 그 폴더를 가진 항목의 계정을 확정한다
+            # (창이 열려 있으면 목록에만 → «저장» 때 반영, 닫혀 있으면 저장된 설정에 바로)
+            only = {acc.norm(folder)}
+            changed = self.reconcile_rows(only) if self.settings_win else self.reconcile_saved(only)
+            if self.settings_win and changed:
+                self.rebuild_rows()
             msg = t("login_relogin_done", name=p.name)
+            if changed:
+                msg += " " + t("account_changed_applied", n=changed)
         if self.settings_win and getattr(self, "rescan_label", None):
             self.rescan_label.configure(text=msg)
         self.notify(msg)
@@ -2557,6 +2714,7 @@ class StatusBar:
                     acc.remove_managed(folder, CONFIG_DIR)
                 except Exception as e:
                     applog.warn("remove_managed", e)
+                    messagebox.showerror(APP_TITLE, t("remove_failed", path=folder, e=e), parent=self.settings_win)
 
     def fill_status(self):
         if not self.settings_win or not hasattr(self, "status_label"):
@@ -2591,8 +2749,13 @@ class StatusBar:
         """저장 + 바에 즉시 반영. close=False 면 창은 그대로 두고 «저장됨 ✓» 만 잠깐 보여준다."""
         new = self.form_settings()
         lang_changed = new["language"] != self.settings["language"]
+        old_acct = {entry_key(e): e.get("acct") or "" for e in self.settings["entries"]}
         self.settings = new
         save_settings(self.settings)
+        for e in new["entries"]:                           # 다른 계정을 따르게 된 항목 — 이전 계정의 값은 버린다
+            k = entry_key(e)
+            if old_acct.get(k) and old_acct[k] != (e.get("acct") or ""):
+                self.forget_entry_data(k)
         self.apply_pending_deletes()
         try:
             set_autostart(self.v_auto.get())
@@ -2631,15 +2794,22 @@ class StatusBar:
         """«저장» 때만: 지운 항목 중 앱이 만든 계정 폴더를 (확인받은 것만) 지운다. 지금 목록이 아직 쓰는 폴더는 건드리지 않는다.
         그 계정의 사용량 캐시도 남기지 않는다."""
         keep = {acc.norm(p_) for e in self.settings["entries"] for p_ in acc.entry_paths(e)}
+        busy = {acc.norm(j["folder"]) for j in self.logins}   # 로그인이 진행 중인 폴더는 지우지 않는다
+        failed = []
         for path in self.pending_delete:
             if acc.norm(path) in keep:
+                continue
+            if acc.norm(path) in busy:
+                failed.append(t("remove_skipped_login", path=path))
                 continue
             try:
                 acc.remove_managed(path, CONFIG_DIR)
             except Exception as e:
                 applog.warn("remove_managed", e)
-                messagebox.showerror(APP_TITLE, t("remove_failed", path=path, e=e), parent=self.settings_win)
+                failed.append(t("remove_failed", path=path, e=e))
         self.pending_delete = []
+        if failed:                                         # 실패를 삼키지 않는다
+            messagebox.showerror(APP_TITLE, "\n\n".join(failed), parent=self.settings_win)
         live = {entry_key(e) for e in self.settings["entries"]}
         for k in [k for k in self.data if k not in live]:
             self.data.pop(k, None)

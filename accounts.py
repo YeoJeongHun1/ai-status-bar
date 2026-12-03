@@ -8,10 +8,16 @@
   → 사용자가 지운 계정은 되살아나지 않고, 새로 생긴 폴더(Orca 새 프로필 등)만 붙는다.
   이 키가 없는 이전 판 설정은 «이전 판도 보던 소스»(env·home·keychain)를 이미 본 것으로 기록만 하고 새 소스(Orca)만 붙인다.
 - 조회 폴더 고르기: 한 계정의 여러 폴더 중 토큰이 아직 유효한(만료가 가장 늦은) 폴더. **토큰은 갱신하지 않는다.**
+- 폴더의 로그인 계정이 바뀐 경우 (같은 폴더에서 /login 으로 다른 계정에 들어감):
+  항목 = 계정(acct). 조회·연결 정보 직전에 폴더마다 계정을 다시 계산해, 항목 계정과 **다른 계정이 된 폴더는 후보에서 뺀다**
+  (다른 계정의 사용량이 이 항목에 섞이지 않게). 남은 폴더가 없으면 «err_account_changed».
+  확정은 사용자가 누른 동작에서만(reconcile): «다시 탐색»·«다시 로그인» 때 — 주 폴더가 다른 계정이 됐으면 항목이 그 새 계정을
+  따르고(항목 키 = 주 폴더라서 바의 줄·고정 항목·상태줄 연결이 그대로 유지된다; 라벨·값·캐시는 새 계정 것으로 다시),
+  다른 계정이 된 alt 폴더는 떼어 내 그 계정의 항목에 붙이거나 새 항목으로 만든다.
 - 조회 단위: 같은 계정을 가리키는 항목이 둘 이상이어도 요청은 한 번 (폭주 방지).
 - 앱이 만든 계정 폴더(«계정 추가»): <설정 폴더>/accounts/<cli>-<시각>. 지우기는 이 폴더 바로 아래·링크 아님일 때만.
 - 공식 CLI 로그인 실행 명세: 경로·문구는 환경변수로만 넘기고 명령 문자열에 끼워 넣지 않는다(셸 주입 없음).
-- 사용량 캐시: 마지막 성공 값의 수치·리셋 시각·모델명·조회 시각만. 키는 항목 키의 SHA-1 (경로 원문 없음). 토큰·이메일 없음.
+- 사용량 캐시: 마지막 성공 값의 수치·리셋 시각·모델명·조회 시각만. 키는 항목 키+계정 해시의 SHA-1 (경로 원문 없음). 토큰·이메일 없음.
 """
 import hashlib
 import json
@@ -55,6 +61,59 @@ def sanitize_discovered(raw):
     if not isinstance(raw, list):
         return None
     return [str(x) for x in raw if isinstance(x, str)][:2000]
+
+
+def path_accts(provider, paths):
+    """폴더마다 지금 로그인된 계정의 해시 ("" = 알 수 없음)."""
+    return {p: acct_id(provider, p) for p in paths}
+
+
+def usable_paths(provider, acct, paths, ids=None):
+    """조회·연결 정보에 쓸 폴더 — 지금 계정이 acct 와 같거나 알 수 없는 폴더. 다른 계정이 된 폴더는 뺀다 (acct 가 비면 전부)."""
+    paths = list(paths)
+    if not acct:
+        return paths
+    ids = ids if ids is not None else path_accts(provider, paths)
+    return [p for p in paths if ids.get(p, "") in ("", acct)]
+
+
+def foreign_paths(provider, e, ids=None):
+    """항목의 폴더 중 다른 계정이 된 것 (행 표시·reconcile 용)."""
+    if not e.get("acct"):
+        return []
+    paths = entry_paths(e)
+    ids = ids if ids is not None else path_accts(provider, paths)
+    return [p for p in paths if ids.get(p) and ids[p] != e["acct"]]
+
+
+def reconcile(entries, providers, only=None):
+    """폴더의 계정이 바뀐 것을 확정한다 (사용자가 누른 «다시 탐색»·«다시 로그인» 때만).
+    only: 이 폴더(정규화 경로)들을 가진 항목만. → (adopted, detached)
+      adopted  = 주 폴더가 다른 계정이 되어 그 새 계정을 따르게 된 항목들 (호출자가 라벨·값·캐시를 새로 한다)
+      detached = 떼어 낸 (provider, 폴더) — 호출자가 add_found 로 다시 붙인다."""
+    by_id = {p.id: p for p in providers}
+    adopted, detached = [], []
+    for e in entries:
+        p = by_id.get(e["provider"])
+        if not p:
+            continue
+        paths = entry_paths(e)
+        if only is not None and not ({norm(x) for x in paths} & set(only)):
+            continue
+        ids = path_accts(p, paths)
+        prim = ids.get(paths[0], "")
+        if prim and prim != e.get("acct"):
+            if e.get("acct"):
+                adopted.append(e)
+            e["acct"] = prim
+        keep = []
+        for x in list(e.get("alt_paths") or []):
+            if ids.get(x) and ids[x] != e["acct"]:
+                detached.append((p, x))
+            else:
+                keep.append(x)
+        e["alt_paths"] = keep
+    return adopted, detached
 
 
 def entry_paths(e):
@@ -206,7 +265,8 @@ def pick_folder(provider, paths, now=None):
 
 def fetch_units(entries, key_of):
     """같은 계정(acct)을 가리키는 항목들을 한 조회 단위로 묶는다.
-    → [{"key": 첫 항목 키, "provider", "paths": 폴더 합집합, "entry_keys": [...]}]"""
+    → [{"key": 첫 항목 키, "provider", "acct", "paths": 폴더 합집합, "entry_keys": [...]}]
+    조회 직전에 usable_paths(provider, acct, paths) 로 다른 계정이 된 폴더를 뺀다."""
     units, by_acct = [], {}
     for e in entries:
         k = key_of(e)
@@ -218,7 +278,7 @@ def fetch_units(entries, key_of):
                 if norm(p) not in {norm(q) for q in u["paths"]}:
                     u["paths"].append(p)
             continue
-        u = {"key": k, "provider": e["provider"], "paths": entry_paths(e), "entry_keys": [k]}
+        u = {"key": k, "provider": e["provider"], "acct": e.get("acct") or "", "paths": entry_paths(e), "entry_keys": [k]}
         units.append(u)
         if ga:
             by_acct[ga] = u
@@ -256,46 +316,68 @@ def _is_link_or_junction(path):
 
 
 def is_managed(path, config_dir):
-    """앱이 만든 계정 폴더인가 — <config>/accounts 의 **바로 아래** 실제 폴더(링크·정션 아님)일 때만 True."""
+    """앱이 만든 계정 폴더인가 — <config>/accounts 의 **바로 아래** 실제 폴더일 때만 True.
+    폴더 자신·accounts 폴더·설정 폴더 중 하나라도 링크·정션이면 False (다른 곳의 폴더를 지우게 되지 않게)."""
     try:
-        base = os.path.realpath(accounts_dir(config_dir))
+        cfg = os.path.abspath(config_dir)
+        base = os.path.abspath(accounts_dir(cfg))
         p = os.path.abspath(path)
-        if _is_link_or_junction(p) or not os.path.isdir(p):
+        if not os.path.isdir(p) or any(_is_link_or_junction(x) for x in (p, base, cfg)):
             return False
-        return os.path.normcase(os.path.dirname(os.path.realpath(p))) == os.path.normcase(base) and \
-            os.path.normcase(os.path.dirname(p)) == os.path.normcase(os.path.abspath(accounts_dir(config_dir)))
+        if os.path.normcase(os.path.dirname(p)) != os.path.normcase(base):
+            return False
+        return os.path.normcase(os.path.dirname(os.path.realpath(p))) == os.path.normcase(os.path.realpath(base))
     except Exception:
         return False
 
 
-def remove_managed(path, config_dir):
-    """앱이 만든 폴더만 지운다. 그 밖의 폴더면 ValueError (아무것도 지우지 않음)."""
+def remove_managed(path, config_dir, _before_rmtree=None):
+    """앱이 만든 폴더만 지운다. 그 밖의 폴더면 ValueError (아무것도 지우지 않음).
+    rmtree 바로 앞에서 한 번 더 검사한다. 다 지우지 못하면 OSError (실패를 삼키지 않는다)."""
     if not is_managed(path, config_dir):
         raise ValueError("not an app-managed account folder")
+    if _before_rmtree:
+        _before_rmtree()                       # 테스트용: 검사와 삭제 사이에 바뀌는 상황을 흉내
+    if not is_managed(path, config_dir):
+        raise ValueError("not an app-managed account folder")
+    errors = []
 
-    def _retry(func, p, _exc):
+    def _retry(func, p, exc):
         try:
             os.chmod(p, stat.S_IWRITE)
             func(p)
-        except Exception:
-            pass
-    shutil.rmtree(path, onerror=_retry)
+        except Exception as e:
+            errors.append(e)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_retry)
+    else:
+        shutil.rmtree(path, onerror=_retry)
+    if os.path.exists(path):
+        raise OSError(f"could not delete: {errors[0] if errors else 'unknown'}")
 
 
 # ---------- 공식 CLI 로그인 ----------
 
 def cred_stamp(provider, folder):
-    """로그인 파일의 수정 시각(없으면 None) — 로그인 전후를 비교해 «끝났나» 를 본다."""
+    """로그인 파일의 (수정 시각 ns, 크기). 없으면 None — 로그인 전후 비교용."""
     try:
-        return os.path.getmtime(os.path.join(folder, provider.cred_file))
+        st = os.stat(os.path.join(folder, provider.cred_file))
+        return (st.st_mtime_ns, st.st_size)
     except OSError:
         return None
 
 
-def login_finished(provider, folder, before_stamp):
-    """로그인 파일이 새로 생겼거나 바뀌었으면 True."""
-    now = cred_stamp(provider, folder)
-    return now is not None and (before_stamp is None or now > before_stamp)
+def login_finished(provider, folder, before_stamp, now=None):
+    """로그인이 끝났나 — 로그인 파일이 새로 생겼거나 바뀌었고(수정 시각·크기), **그 안의 토큰 만료가 아직 미래**일 때만 True.
+    파일을 건드리기만 했거나(만료된 토큰 그대로) 쓰는 도중이면 아직 아니다."""
+    cur = cred_stamp(provider, folder)
+    if cur is None or (before_stamp is not None and cur == before_stamp):
+        return False
+    try:
+        exp = provider.token_expiry(folder)
+    except Exception:
+        exp = None
+    return bool(exp and exp > (now or datetime.now()))
 
 
 def powershell_exe():
@@ -317,7 +399,9 @@ def login_spec(provider, folder, message="", title="", which=shutil.which, platf
     if not exe:
         return None
     env = dict(os.environ)
-    env[provider.env_var] = folder
+    env.pop(provider.env_var, None)            # 이 앱이 물려받은 값(예: Orca 터미널의 CLAUDE_CONFIG_DIR)은 버린다
+    if not provider.is_default_dir(folder):
+        env[provider.env_var] = folder         # 기본 폴더(홈\.claude · 홈\.codex)면 설정하지 않는다 — CLI 가 홈의 .claude.json 등을 쓰게
     env["AISB_CLI"] = exe
     env["AISB_MSG"] = message or ""
     env["AISB_TITLE"] = title or ""
@@ -334,9 +418,17 @@ def launch_login(spec):
                             stdin=None, stdout=None, stderr=None, close_fds=True)
 
 
+def ps_quote(s):
+    """PowerShell 작은따옴표 문자열 — 안의 ' 는 '' 로. ($ · ` · " 는 작은따옴표 안에서 해석되지 않는다)"""
+    return "'" + str(s).replace("'", "''") + "'"
+
+
 def manual_login_command(provider, folder):
-    """CLI 를 못 찾았을 때 안내용으로 «보여 주기만» 하는 명령 (실행하지 않는다)."""
-    return f'$env:{provider.env_var} = "{folder}"; {provider.cli_name} {" ".join(provider.login_args)}'
+    """CLI 를 못 찾았을 때 안내용으로 «보여 주기만» 하는 명령 (실행하지 않는다). 기본 폴더면 환경변수 없이."""
+    cmd = f'{provider.cli_name} {" ".join(provider.login_args)}'
+    if provider.is_default_dir(folder):
+        return f'Remove-Item Env:{provider.env_var} -ErrorAction SilentlyContinue; {cmd}'
+    return f'$env:{provider.env_var} = {ps_quote(folder)}; {cmd}'
 
 
 # ---------- 사용량 캐시 (마지막 성공 값) ----------
@@ -345,8 +437,10 @@ def cache_path(config_dir):
     return os.path.join(config_dir, CACHE_NAME)
 
 
-def cache_key(entry_key):
-    return hashlib.sha1(str(entry_key).encode("utf-8")).hexdigest()[:16]
+def cache_key(entry_key, acct=""):
+    """항목 키(+ 계정 해시)의 SHA-1. 같은 폴더가 다른 계정이 되면 키가 달라져 이전 계정의 값이 섞이지 않는다."""
+    raw = f"{entry_key}|{acct}" if acct else str(entry_key)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
 def _ts(dt):
@@ -401,9 +495,11 @@ def load_cache(path):
     return out
 
 
-def save_cache(path, usages_by_entry_key):
-    """{항목 키: usage} 를 원자적으로 쓴다. 지금 목록에 있는 항목만 (지운 계정의 값은 남기지 않는다)."""
-    items = {cache_key(k): usage_to_cache(u) for k, u in usages_by_entry_key.items() if u}
+def save_cache(path, usages_by_entry_key, accts=None):
+    """{항목 키: usage} 를 원자적으로 쓴다. 지금 목록에 있는 항목만 (지운 계정의 값은 남기지 않는다).
+    accts: {항목 키: 계정 해시} — 캐시 키에 넣는다. 메인 스레드에서만 부른다(임시 파일 이름이 하나라서)."""
+    accts = accts or {}
+    items = {cache_key(k, accts.get(k, "")): usage_to_cache(u) for k, u in usages_by_entry_key.items() if u}
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:

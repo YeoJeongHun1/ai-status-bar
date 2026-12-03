@@ -61,6 +61,7 @@ class ClaudeCode(Provider):
     env_var = "CLAUDE_CONFIG_DIR"
     cli_name = "claude"
     login_args = ("auth", "login")      # `claude auth login --help` 로 확인 (Claude Code 2.1.x)
+    home_dir_name = ".claude"           # 기본 폴더는 계정 정보를 홈의 .claude.json 에 쓴다 — 환경변수를 주면 폴더 안에 쓴다
 
     # --- 계정 ---
     def discover_sources(self):
