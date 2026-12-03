@@ -33,7 +33,7 @@ OPTIONS = {
     "argv_emulation": False,
     "iconfile": "mac/AIStatusBar.icns",
     "packages": ["mac", "providers", "rumps", "PIL", "Quartz"],
-    "includes": ["i18n", "polling", "applog", "version"],
+    "includes": ["i18n", "polling", "applog", "version", "accounts", "bar_model"],   # 설정 키 보존(mac/settings.py)에 쓴다
     "excludes": ["tkinter", "test", "unittest", "pydoc_data", "setuptools", "pip", "wheel", "py2app"],
     "plist": {
         "CFBundleName": "AI Status Bar",

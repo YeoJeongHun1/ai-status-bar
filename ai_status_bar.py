@@ -22,13 +22,16 @@ import queue
 import shutil
 import sys
 import threading
+import time
 import tkinter as tk
 import webbrowser
 from datetime import datetime
 from tkinter import colorchooser, filedialog, messagebox, ttk
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import accounts as acc                                                    # noqa: E402
 import applog                                                             # noqa: E402
+import bar_model as bm                                                    # noqa: E402
 import layout                                                             # noqa: E402
 import polling                                                            # noqa: E402
 import taskbar as tb                                                      # noqa: E402
@@ -58,6 +61,9 @@ OUTER_BAND = 10         # 우리 창 «바깥» 양옆 몇 px 에 내용이 들�
 SETTLE_CONFIRM_MS = 3000  # 재측정 결과가 지금 자리와 다르면 이만큼 뒤 한 번 더 재서 같을 때만 옮긴다
 HOVER_GUARD_MS = 250    # 호버 중엔 이 주기로 «실제 커서가 아직 바 위인가» 를 재확인해 카드를 닫는다 (Leave 누락 안전망)
 POPUP_SEC = 12          # 상세 팝업 자동 닫힘
+FETCH_PACE_SEC = 0.5    # 한 번의 조회에서 계정과 계정 사이 쉬는 시간 — 계정이 많아도 요청이 한꺼번에 몰리지 않게
+LOGIN_WATCH_MS = 1000   # «계정 추가»·«다시 로그인» 뒤 로그인 파일이 생겼는지 보는 주기
+LOGIN_WATCH_MAX_SEC = 20 * 60   # 이만큼 지나도 안 끝나면 지켜보기를 그만둔다 (터미널은 닫지 않는다)
 
 FROZEN = getattr(sys, "frozen", False)
 BASE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
@@ -77,7 +83,9 @@ PLACEMENTS = ("left", "auto")                 # left = 위젯/시작 버튼 뒤 
 OVERFLOW_POLICIES = ("slide", "numbers", "collapse")   # «모두 동시에» 가 안 들어갈 때
 INDICATORS = ("dots", "arrow", "none")        # 클릭 전환·슬라이드 모드의 전환 표시: 왼쪽 페이지 점 / 왼쪽 ⇄ / 없음(항목 클릭만)
 DEFAULT_SETTINGS = {
-    "entries": [],               # [{"provider", "path", "label", "enabled", "windows": {"5h": True, "7d": True}}]
+    "entries": [],               # [{"provider", "path", "label", "enabled", "windows": {"5h": True, "7d": True},
+                                 #   "alt_paths": [같은 계정의 다른 폴더], "acct": 계정 해시(accounts.acct_id)}]
+    "bar": json.loads(json.dumps(bm.DEFAULT_BAR)),   # 바 구성: 블록(열) → 줄(1~3) — bar_model.py
     "display_mode": "all",       # all = 모두 동시에 / click = 클릭으로 전환 / slide = 자동 슬라이드 / fixed = 하나 고정
     "slide_sec": 30,
     "fixed_entry": "",           # "provider|path"
@@ -90,6 +98,7 @@ DEFAULT_SETTINGS = {
     "data_source": "api",        # api = 비공식 API / official = 상태줄 데이터만 (네트워크 0)
     "official_hide_unsupported": True,
     "seen_providers": [],        # 자동 탐색을 한 번 돌린 제공자 — 새 제공자가 추가되면 그것만 한 번 더 탐색한다
+    "discovered": [],            # 탐색이 한 번이라도 내놓은 폴더("provider|정규화 경로") — 지운 계정을 다시 붙이지 않는다
 }
 PROVIDERS = all_providers()
 
@@ -151,13 +160,17 @@ def load_settings():
             entries.append({"provider": a["provider"], "path": str(a["path"]),
                             "label": str(a.get("label") or get_provider(a["provider"]).label(a["path"])),
                             "enabled": bool(a.get("enabled", True)),
-                            "windows": {k: bool(v) for k, v in wins.items()}})
+                            "windows": {k: bool(v) for k, v in wins.items()}, **acc.entry_extras(a)})
     for a in raw.get("accounts") or []:                      # 이전 이름의 계정 목록 → Claude Code 항목
         if isinstance(a, dict) and a.get("path"):
             entries.append({"provider": "claude_code", "path": str(a["path"]),
                             "label": str(a.get("label") or get_provider("claude_code").label(a["path"])),
-                            "enabled": bool(a.get("enabled", True)), "windows": dict(old_windows)})
+                            "enabled": bool(a.get("enabled", True)), "windows": dict(old_windows),
+                            "alt_paths": [], "acct": ""})
     s["entries"] = entries
+    # 바 구성 — 이 키가 없는 이전 판 설정은 «auto»(계정마다 블록 하나 = 이전과 같은 화면)
+    s["bar"] = bm.drop_accounts(bm.sanitize_bar(raw.get("bar")), {entry_key(e) for e in entries})
+    s["discovered"] = acc.sanitize_discovered(raw.get("discovered"))
     return s
 
 
@@ -186,16 +199,48 @@ def enabled_entries_of(settings):
     return out
 
 
-def merge_discovered(entries, providers=None):
-    """제공자들을 자동 탐색해 목록에 없는 계정을 뒤에 붙인다. 새로 붙은 개수를 돌려준다."""
-    known = {(e["provider"], os.path.normcase(os.path.abspath(e["path"]))) for e in entries}
-    added = 0
-    for p in providers or PROVIDERS:
-        for d in p.discover():
-            if (p.id, os.path.normcase(d)) not in known:
-                entries.append({"provider": p.id, "path": d, "label": p.label(d), "enabled": True, "windows": {}})
-                added += 1
-    return added
+class _ManagedSource:
+    """앱이 만든 계정 폴더(<설정 폴더>/accounts/<cli>-…)를 탐색 소스로 — 로그인을 늦게 마쳐도 «다시 탐색» 으로 잡힌다."""
+
+    def __init__(self, provider):
+        self.p = provider
+        self.id = provider.id
+
+    def __getattr__(self, name):
+        return getattr(self.p, name)
+
+    def discover_sources(self):
+        out = list(self.p.discover_sources())
+        base = acc.accounts_dir(CONFIG_DIR)
+        try:
+            names = sorted(os.listdir(base))
+        except OSError:
+            names = []
+        for n in names:
+            d = os.path.join(base, n)
+            if n.startswith(self.p.cli_name + "-") and os.path.isfile(os.path.join(d, self.p.cred_file)):
+                out.append((d, "app"))
+        return out
+
+
+def discovery_providers():
+    return [_ManagedSource(p) for p in PROVIDERS]
+
+
+def read_official_any(provider, paths):
+    """공식 모드: 같은 계정의 폴더들 중 상태줄 export 가 가장 최근인 것. 하나도 없으면 첫 폴더의 오류."""
+    best, first_err = None, None
+    for path in paths:
+        try:
+            got = provider.fetch_official(path)
+        except Exception as e:
+            first_err = first_err or e
+            continue
+        if best is None or (got[1] or datetime.min) > (best[1] or datetime.min):
+            best = got
+    if best is None:
+        raise first_err or RuntimeError("err_official_missing")
+    return best
 
 
 def migrate_old_shortcut():
@@ -215,12 +260,13 @@ class StatusBar:
         self.scale = tb.make_dpi_aware()
         self.settings = load_settings()
         set_language(self.settings["language"])
-        # 처음 보는 제공자만 자동 탐색한다 (사용자가 지운 계정을 매번 되살리지 않도록)
-        new_providers = [p for p in PROVIDERS if p.id not in self.settings["seen_providers"]]
-        if new_providers:
-            merge_discovered(self.settings["entries"], new_providers)
-            self.settings["seen_providers"] = [p.id for p in PROVIDERS]
-            save_settings(self.settings)
+        # 처음 보는 폴더만 자동으로 붙인다 (같은 계정이면 그 항목의 다른 폴더로). 사용자가 지운 계정은 되살리지 않는다 — accounts.py
+        try:
+            _, changed = acc.startup_discover(self.settings, discovery_providers())
+            if changed:
+                save_settings(self.settings)
+        except Exception as e:
+            applog.warn("startup_discover", e)
         migrate_old_shortcut()
         self.root = tk.Tk()
         self.root.title(APP_TITLE)
@@ -230,6 +276,10 @@ class StatusBar:
         self.root.tk.call("tk", "scaling", self.scale * 96 / 72)
         applog.install_crash_handlers(self.root)      # --windowed 빌드에서 사라지던 예외를 logs\error.log 로
         self.data = {}                                # entry key -> {"usage", "error", "last_ok", "saved_at", "next_try"}
+        self.load_usage_cache()                       # 마지막 성공 값(디스크) — 만료 계정도 흐리게 + «N시간 전» 으로 보인다
+        self._cache_sig = None
+        self.logins = []                              # 진행 중인 «계정 추가»·«다시 로그인» 지켜보기
+        self.pending_delete = []                      # 저장할 때 지울, 앱이 만든 계정 폴더
         self.backoff = polling.Backoff()              # 계정별 429/5xx/네트워크 오류 지수 백오프
         self.debounce = polling.Debounce()            # 수동 새로고침 연타 흡수 (10초)
         self._refresh_lock = threading.Lock()         # 인플라이트 락 — 조회가 도는 동안 또 시작하지 않는다
@@ -352,31 +402,46 @@ class StatusBar:
             out.append(e)
         return out
 
-    def visible_entries(self):
-        """지금 바에 그릴 항목들."""
-        ents = self.enabled_entries()
-        if not ents:
+    def entries_by_key(self):
+        return {entry_key(e): e for e in (self._ov["entries"] if self._ov else self.cfg()["entries"])}
+
+    def blocks(self):
+        """그릴 수 있는 블록 전부 (표시 방식 적용 전). auto = 켜진 계정마다 하나, custom = 사용자가 구성한 것."""
+        return bm.blocks_for(self.cfg()["bar"], self.enabled_entries(), entry_key)
+
+    def visible_blocks(self):
+        """지금 바에 그릴 블록들 — 표시 방식(모두/클릭/슬라이드/고정)은 블록 단위로 돈다."""
+        blks = self.blocks()
+        if not blks:
             return []
         S = self.cfg()
         mode = self.display_mode()
         if mode == "fixed":
-            for e in ents:
-                if entry_key(e) == S["fixed_entry"]:
-                    return [e]
-            return [ents[0]]
+            for b in blks:
+                if b["id"] == S["fixed_entry"]:
+                    return [b]
+            return [blks[0]]
         if mode in ("click", "slide"):
             if self._ov:
-                return [ents[0]]
-            self.cur %= len(ents)
-            return [ents[self.cur]]
-        return ents
+                return [blks[0]]
+            self.cur %= len(blks)
+            return [blks[self.cur]]
+        return blks
+
+    def visible_entries(self):
+        """지금 보이는 블록들이 가리키는 계정 (트레이 아이콘 등)."""
+        by = self.entries_by_key()
+        return [by[k] for b in self.visible_blocks() for k in bm.block_accounts(b) if k in by]
+
+    def block_name(self, b):
+        return bm.block_name(b, self.entries_by_key(), lambda e: get_provider(e["provider"]).short)
 
     def switchable(self):
-        return self.display_mode() in ("click", "slide") and len(self.enabled_entries()) > 1
+        return self.display_mode() in ("click", "slide") and len(self.blocks()) > 1
 
     def next_entry(self):
         if self.switchable():
-            self.cur = (self.cur + 1) % len(self.enabled_entries())
+            self.cur = (self.cur + 1) % len(self.blocks())
             self.redraw()
         self.schedule_cycle()
 
@@ -415,7 +480,7 @@ class StatusBar:
             self.cycle_job = None
         if self.hovering:                              # 바 위에 마우스가 있으면 정지 — Leave 때 주기 전체를 새로 시작
             return
-        if self.display_mode() == "slide" and len(self.enabled_entries()) > 1:
+        if self.display_mode() == "slide" and len(self.blocks()) > 1:
             self.cycle_job = self.root.after(self.settings["slide_sec"] * 1000, self.next_entry)
 
     # --- 다른 스레드에서 온 일감을 메인 루프에서 처리 ---
@@ -606,7 +671,7 @@ class StatusBar:
         fit = self.try_fit(shrink, slack=self.px(OVERFLOW_SLACK) if before else 0)
         if fit is None and self.gaps:
             policy = self.settings["overflow_policy"]
-            multi = self.settings["display_mode"] == "all" and len(self.enabled_entries()) > 1
+            multi = self.settings["display_mode"] == "all" and len(self.blocks()) > 1
             if policy == "slide" and multi:
                 self.auto_adjusted = "slide"                         # 한 항목씩 (visible_entries 가 display_mode() 를 따른다)
                 fit = self.try_fit(shrink)
@@ -715,26 +780,59 @@ class StatusBar:
 
     def _refresh(self):
         """폴링 스레드. **저장된 설정(self.settings)만** 읽는다 — 설정 창 미리보기의 임시 오버라이드(_ov)는 절대 보지 않는다.
-        공식 모드는 네트워크 코드를 한 줄도 타지 않는다 (fetch 미호출). 결과 반영은 메인 스레드(after_refresh)에서."""
+        공식 모드는 네트워크 코드를 한 줄도 타지 않는다 (fetch 미호출). 결과 반영은 메인 스레드(after_refresh)에서.
+        같은 계정을 가리키는 항목이 여럿이어도 요청은 한 번(accounts.fetch_units), 계정 사이엔 FETCH_PACE_SEC 쉰다.
+        한 계정의 폴더가 여럿이면 토큰이 아직 유효한 폴더로 조회한다 — 토큰은 갱신하지 않는다."""
         if not self._refresh_lock.acquire(blocking=False):
             return
         try:
             settings = self.settings
             official = settings["data_source"] == "official"
             entries = list(enabled_entries_of(settings))
+            units = acc.fetch_units(entries, entry_key)
 
-            def fetch(e):
-                p = get_provider(e["provider"])
+            def fetch(u):
+                p = get_provider(u["provider"])
                 if official:
-                    return p.fetch_official(e["path"])
-                return p.fetch(e["path"]), None
+                    return read_official_any(p, u["paths"])
+                return p.fetch(acc.pick_folder(p, u["paths"])), None
 
-            polling.run_refresh(entries, fetch, self.data, self.backoff, key_of=entry_key)
+            pace = None if official else (lambda: time.sleep(FETCH_PACE_SEC))
+            polling.run_refresh(units, fetch, self.data, self.backoff, key_of=lambda u: u["key"], pace=pace)
+            for u in units:                                  # 같은 계정의 다른 항목은 같은 값을 본다
+                for k in u["entry_keys"][1:]:
+                    self.data[k] = self.data[u["key"]]
+            self.save_usage_cache(entries)
         except Exception as ex:
             applog.warn("_refresh", ex)
         finally:
             self._refresh_lock.release()
         self.call_soon(self.after_refresh)
+
+    # --- 마지막 성공 값 캐시 (accounts.py: 수치·리셋 시각·모델명·시각만) ---
+    def load_usage_cache(self):
+        try:
+            cached = acc.load_cache(acc.cache_path(CONFIG_DIR))
+        except Exception as e:
+            applog.warn("load_usage_cache", e)
+            return
+        for e in self.settings["entries"]:
+            u = cached.get(acc.cache_key(entry_key(e)))
+            if u:
+                self.data[entry_key(e)] = {"usage": u, "error": None, "last_ok": u["fetched_at"], "saved_at": None, "next_try": None}
+
+    def save_usage_cache(self, entries):
+        """새로 성공한 값이 있을 때만 쓴다 (지금 목록에 있는 항목만 — 지운 계정의 값은 남기지 않는다)."""
+        usages = {entry_key(e): (self.data.get(entry_key(e)) or {}).get("usage") for e in self.settings["entries"]}
+        usages = {k: u for k, u in usages.items() if u}
+        sig = tuple(sorted((k, str(u.get("fetched_at"))) for k, u in usages.items()))
+        if sig == self._cache_sig:
+            return
+        try:
+            acc.save_cache(acc.cache_path(CONFIG_DIR), usages)
+            self._cache_sig = sig
+        except Exception as e:
+            applog.warn("save_usage_cache", e)
 
     def after_refresh(self):
         self.relayout(settle=True)
@@ -754,10 +852,23 @@ class StatusBar:
         item = c.create_text(x, y, text=s, fill=fill, font=font, anchor="w", tags=tags or self._tags)
         return c.bbox(item)[2] + self.px(gap)
 
-    def entry_windows(self, e, usage):
-        return [w for w in usage["windows"] if e["windows"].get(w["key"], True)]
+    def font_pt(self, pt):
+        """«모양 › 글자 크기» 를 반영한 pt (100% 면 그대로 — 이전 판과 같은 크기)."""
+        f = self.cfg()["bar"]["look"]["font"]
+        return pt if f == 100 else max(6, round(pt * f / 100))
 
-    def draw(self, canvas=None, mode=None, height=None, entries=None):
+    def stale_after(self):
+        """이보다 오래된 값은 흐리게 + «N분/시간 전». 공식 모드는 이전 판과 같은 10분, API 모드는 조회 주기 2번 이상."""
+        return cc.STALE_AFTER_SEC if self.official() else max(cc.STALE_AFTER_SEC, 2 * POLL_SEC)
+
+    def resolve_ctx(self):
+        S = self.cfg()
+        return {"settings": S, "look": S["bar"]["look"], "now": datetime.now(), "official": self.official(),
+                "stale_after": self.stale_after(), "data": self._ov["data"] if self._ov else self.data,
+                "entries": {entry_key(e): e for e in self.enabled_entries()}, "key_of": entry_key,
+                "short_of": lambda e: get_provider(e["provider"]).short}
+
+    def draw(self, canvas=None, mode=None, height=None, blocks=None):
         c = canvas or self.canvas
         mode = mode or self.mode
         h = height or self.h
@@ -767,30 +878,91 @@ class StatusBar:
         if mode == "collapsed":
             c.create_text(self.px(12), h // 2, text="›", fill=self.fg, font=self.font(14, True))
             return self.px(24)
-        ents = entries if entries is not None else self.visible_entries()
-        if not ents:
+        blks = blocks if blocks is not None else self.visible_blocks()
+        if not blks:
             return self.text(c, self.px(4), h // 2, t("bar_no_entries"), self.dim, self.font(9))
-        st = self.cfg()["style"]
+        resolved = bm.resolve(blks, self.resolve_ctx())
+        look = self.cfg()["bar"]["look"]
         spans = []
         x = self.px(4)
         x = self.draw_indicator(c, x, h)
-        for i, e in enumerate(ents):
+        for i, rb in enumerate(resolved):
             if i:
                 c.create_line(x, self.px(8), x, h - self.px(8), fill=self.line)
                 x += self.px(10)
             self._tags = (f"entry:{i}",)
             x0 = x
             hit = c.create_polygon(0, 0, 0, 0, fill=self.hit, outline=self.hit, tags=("hit", f"hit:{i}"))
-            if st["label"]:
-                x = self.text(c, x, h // 2, e["label"], st["label_color"] or self.fg, self.font(9, True), gap=7)
-            x = self.draw_entry(c, x, h, e, mode)
+            x = self.draw_block(c, x, h, rb, mode, look)
             c.coords(hit, *rounded_points(x0 - self.px(5), self.px(4), x + self.px(1), h - self.px(4), self.px(6)))
             c.tag_lower(hit)
-            spans.append((x0, x, e))
+            spans.append((x0, x, rb["id"], rb["accounts"]))
             x += self.px(6)
         self._tags = ()
         if c is self.canvas and self._ov is None:
             self.entry_spans = spans
+        return x
+
+    def level_color(self, level):
+        look = self.cfg()["bar"]["look"]
+        pct = {"ok": 0, "warn": look["warn"], "danger": look["danger"]}.get(level)
+        return self.dim if pct is None else self.rgb(color_for(pct, look["warn"], look["danger"]))
+
+    def text_width(self, c, s, font):
+        item = c.create_text(0, -1000, text=s, font=font, anchor="w")
+        bb = c.bbox(item)
+        c.delete(item)
+        return (bb[2] - bb[0]) if bb else 0
+
+    def draw_block(self, c, x, h, rb, mode, look):
+        """블록 하나: [블록 라벨] 줄 1~3 (세로로 쌓음) [오래됨 · 모델별 · ⚠]. 필요한 오른쪽 끝 x 를 돌려준다."""
+        st = self.cfg()["style"]
+        if rb["label"]:
+            x = self.text(c, x, h // 2, rb["label"], st["label_color"] or self.fg, self.font(self.font_pt(9), True), gap=7)
+        if rb["message"] is not None:
+            return self.text(c, x, h // 2, rb["message"], self.dim, self.font(self.font_pt(9)))
+        lines = rb["lines"]
+        slots = bm.line_slots(h, len(lines) or 1, self.scale, look["font"])
+        label_w = 0
+        if rb["align"]:
+            label_w = max([self.text_width(c, ln["label"], self.font(slots["small"])) for ln in lines if ln["label"]] or [0])
+        right = x
+        for ln, y in zip(lines, slots["ys"]):
+            right = max(right, self.draw_line(c, x, y, ln, mode, look, slots, label_w))
+        x = right + self.px(8) if lines else x
+        for it in rb["after"]:
+            if it["kind"] == "stale":
+                x = self.text(c, x, h // 2, it["text"], self.dim, self.font(self.font_pt(9)))
+            elif it["kind"] == "scoped":
+                x = self.text(c, x, h // 2, it["model"], self.dim, self.font(self.font_pt(9)), gap=3)
+                x = self.text(c, x, h // 2, it["pct_text"], self.level_color(it["level"]), self.font(self.font_pt(11), True))
+            elif it["kind"] == "warn":
+                x = self.text(c, x, h // 2, "⚠", "#e0a030", self.font(self.font_pt(9)))
+        return x
+
+    def draw_line(self, c, x, y, ln, mode, look, slots, label_w=0):
+        """줄 하나: 라벨 · 막대 · % · ↺리셋 (요소마다 켜고 끌 수 있다). compact 단계에서는 막대를 빼고 그린다."""
+        col = self.dim if ln["dim"] else self.level_color(ln["level"])
+        small, big = self.font(slots["small"]), self.font(slots["big"], True)
+        x0 = x
+        if ln["label"]:
+            x = self.text(c, x, y, ln["label"], self.dim, small, gap=4)
+        if label_w:
+            x = max(x, x0 + label_w + self.px(4))
+        if mode == "full" and ln["bar"]:
+            bar_w, bar_h = self.px(look["bar_w"]), slots["bar_h"]
+            c.create_rectangle(x, y - bar_h // 2, x + bar_w, y + bar_h // 2, fill=self.track, outline="", tags=self._tags)
+            fill_w = int(bar_w * ln["fill"])
+            if fill_w:
+                c.create_rectangle(x, y - bar_h // 2, x + fill_w, y + bar_h // 2, fill=col, outline="", tags=self._tags)
+            x += bar_w + self.px(6)
+        if ln["show_pct"]:
+            x = self.text(c, x, y, ln["pct_text"], col, big, gap=6)
+        tail = [s for s in (ln["reset_text"], ln["suffix"]) if s]
+        if tail:
+            x = self.text(c, x, y, " ".join(tail), self.dim, small, gap=0)
+        if ln["warn"]:
+            x = self.text(c, x + self.px(4), y, "⚠", "#e0a030", small, gap=0)
         return x
 
     def draw_indicator(self, c, x, h):
@@ -801,7 +973,7 @@ class StatusBar:
         if not self.switchable():
             return x
         ind = self.cfg()["switch_indicator"]
-        ents = self.enabled_entries()
+        ents = self.blocks()
         cur = 0 if self._ov else (self.cur % len(ents))
         if ind == "dots":
             step, r = self.px(12), self.px(3)
@@ -838,53 +1010,11 @@ class StatusBar:
         return None
 
     def go_to(self, i):
-        ents = self.enabled_entries()
-        if ents:
-            self.cur = i % len(ents)
+        blks = self.blocks()
+        if blks:
+            self.cur = i % len(blks)
             self.redraw()
         self.schedule_cycle()
-
-    def draw_entry(self, c, x, h, e, mode):
-        d = (self._ov["data"] if self._ov else self.data).get(entry_key(e)) or {}
-        u = d.get("usage")
-        if not u:
-            msg = f"⚠ {tr_error(d['error'])}" if d.get("error") else t("bar_loading")
-            return self.text(c, x, h // 2, msg, self.dim, self.font(9))
-        stale_min = None
-        if self.official() and d.get("saved_at"):
-            age = (datetime.now() - d["saved_at"]).total_seconds()
-            if age > cc.STALE_AFTER_SEC:
-                stale_min = int(age // 60)
-        wins = self.entry_windows(e, u)
-        if not wins and not (self.cfg()["show_scoped"] and u["scoped"]):
-            return self.text(c, x, h // 2, t("bar_pick_items"), self.dim, self.font(9))
-        ys = [h // 2] if len(wins) == 1 else [int(h * 0.28), int(h * 0.72)]
-        right = x
-        for w, y in zip(wins[:2], ys):
-            right = max(right, self.draw_line(c, x, y, w, mode, stale=stale_min is not None))
-        x = right + self.px(8) if wins else x
-        if stale_min is not None:
-            x = self.text(c, x, h // 2, t("stale_ago", m=stale_min), self.dim, self.font(9))
-        if self.cfg()["show_scoped"]:
-            for s in u["scoped"]:
-                x = self.text(c, x, h // 2, s["model"], self.dim, self.font(9), gap=3)
-                x = self.text(c, x, h // 2, f"{s['pct']:.0f}%", self.rgb(color_for(s["pct"])), self.font(11, True))
-        if d.get("error"):
-            x = self.text(c, x, h // 2, "⚠", "#e0a030", self.font(9))
-        return x
-
-    def draw_line(self, c, x, y, w, mode, stale=False):
-        col = self.dim if stale else self.rgb(color_for(w["pct"]))
-        x = self.text(c, x, y, w["key"], self.dim, self.font(9), gap=4)
-        if mode == "full":
-            bar_w, bar_h = self.px(90), self.px(7)
-            c.create_rectangle(x, y - bar_h // 2, x + bar_w, y + bar_h // 2, fill=self.track, outline="", tags=self._tags)
-            fill_w = int(bar_w * min(w["pct"], 100) / 100)
-            if fill_w:
-                c.create_rectangle(x, y - bar_h // 2, x + fill_w, y + bar_h // 2, fill=col, outline="", tags=self._tags)
-            x += bar_w + self.px(6)
-        x = self.text(c, x, y, f"{w['pct']:.0f}%", col, self.font(11, True), gap=6)
-        return self.text(c, x, y, f"↺{fmt_reset(w['resets_at'])}", self.dim, self.font(9), gap=0)
 
     @staticmethod
     def rgb(t):
@@ -904,7 +1034,7 @@ class StatusBar:
         c.pack(padx=1, pady=1)
         saved = (self.fg, self.dim, self.track, self.line, self.mode)
         self.fg, self.dim, self.track, self.line = "#f0f0f0", "#a0a0a0", "#404040", "#505050"
-        need = self.draw(c, "full", h, entries=self.enabled_entries()) + self.px(8)
+        need = self.draw(c, "full", h, blocks=self.blocks()) + self.px(8)
         self.fg, self.dim, self.track, self.line, self.mode = saved
         c.configure(width=need)
         _, top, _, bottom = tb.win_rect(tb.taskbar())
@@ -950,10 +1080,17 @@ class StatusBar:
 
     # --- 호버 툴팁: 서비스 · 계정 · 폴더 · 창별 값과 리셋 · 모델별 · 플랜/조회 ---
     def entry_at(self, x):
-        for x0, x1, e in self.entry_spans:
+        """x 밑의 블록 id (없으면 None)."""
+        for x0, x1, bid, _accts in self.entry_spans:
             if x0 <= x <= x1:
-                return e
+                return bid
         return None
+
+    def span_accounts(self, bid):
+        for _x0, _x1, b, accts in self.entry_spans:
+            if b == bid:
+                return list(accts)
+        return []
 
     def on_motion(self, ev):
         if self.leave_job:
@@ -969,14 +1106,15 @@ class StatusBar:
                 self.tooltip_entry = None
                 self.set_hover(None, dots=True)
             if di >= 0:
-                ents = self.enabled_entries()
-                self.show_mini_tip(f"{di + 1}/{len(ents)} · {get_provider(ents[di]['provider']).short} {ents[di]['label']}", ev.x_root)
+                blks = self.blocks()
+                if di < len(blks):
+                    self.show_mini_tip(f"{di + 1}/{len(blks)} · {self.block_name(blks[di])}", ev.x_root)
             else:
                 self.show_mini_tip(t("menu_next"), ev.x_root)
             return
         self.hide_mini_tip()
         e = self.entry_at(ev.x)
-        if e is not self.tooltip_entry:
+        if e != self.tooltip_entry:
             self.hide_tooltip()
             self.tooltip_entry = e
             self.set_hover(e)
@@ -1056,8 +1194,8 @@ class StatusBar:
         if dots and self.dots_span:
             target = "hit:dots"
         elif e is not None:
-            for i, (x0, x1, ent) in enumerate(self.entry_spans):
-                if ent is e:
+            for i, (x0, x1, bid, _accts) in enumerate(self.entry_spans):
+                if bid == e:
                     target = f"hit:{i}"
                     break
         if target == self.hover_target:
@@ -1130,7 +1268,7 @@ class StatusBar:
     def show_tooltip(self, e, x_root, y_root=None):
         """카드형 툴팁 — 전부 Canvas 에 그린다: 서비스 칩 + 라벨 / 폴더 / 창별 미니 막대 / 모델별 칩 / 플랜·조회."""
         self.tooltip_job = None
-        if self.tooltip or self.tooltip_entry is not e:
+        if self.tooltip or self.tooltip_entry != e:
             return
         tip = tk.Toplevel(self.root)
         tip.overrideredirect(True)
@@ -1162,66 +1300,107 @@ class StatusBar:
         c.tag_raise(tid)
         return x + tw + 2 * self.px(pad)
 
-    def draw_tooltip_card(self, c, e):
+    RELOGIN_ERRORS = ("err_token_expired", "err_codex_401", "err_no_token", "err_401")
+
+    def entry_info(self, e):
+        """항목의 연결 정보 — 같은 계정의 여러 폴더 중 지금 조회에 쓰는 폴더 기준."""
+        p = get_provider(e["provider"])
+        try:
+            return p.info(acc.pick_folder(p, acc.entry_paths(e)))
+        except Exception:
+            return {"connected": False, "plan": None, "expires_at": None, "reason": "", "path": e["path"]}
+
+    def draw_tooltip_card(self, c, bid):
+        """블록 위 카드 — 블록이 가리키는 계정마다 한 구획 (계정 하나면 이전 판과 같은 카드)."""
+        by = {entry_key(e): e for e in self.settings["entries"]}
+        keys = [k for k in self.span_accounts(bid) if k in by] if isinstance(bid, str) else []
+        pad, line = self.px(12), self.px(20)
+        c.delete("all")
+        y = pad + line // 2
+        rows = 0
+        for n, k in enumerate(keys):
+            if n:
+                c.create_line(pad, y - line // 2 + self.px(2), self.px(self.TIP_W_MIN) - pad, y - line // 2 + self.px(2), fill="#3a3a3a")
+            y, used = self.draw_card_section(c, by[k], pad, line, y)
+            rows += used
+            if n < len(keys) - 1:
+                y += line
+        H = pad * 2 + max(1, rows) * line + self.px(6)
+        bb = c.bbox("all")
+        W = max(self.px(self.TIP_W_MIN), min(self.px(self.TIP_W_MAX), (bb[2] if bb else 0) + self.px(14)))
+        card = c.create_polygon(*rounded_points(1, 1, W - 1, H - 1, self.px(9)), fill="#1e1e1e", outline="#444444", width=1, smooth=False, tags=("card",))
+        c.tag_lower(card)
+        return W, H
+
+    def draw_card_section(self, c, e, pad, line, y):
+        """계정 하나의 구획: 서비스 칩 + 라벨 / 창별 미니 막대 / 모델별 칩 / 플랜·조회. (마지막 줄의 y, 쓴 줄 수)"""
         p = get_provider(e["provider"])
         d = self.data.get(entry_key(e)) or {}
         u = d.get("usage")
-        pad, line = self.px(12), self.px(20)
-        rows = 1 + (len(u["windows"]) if u else 1) + (1 if u and u.get("scoped") and self.settings["show_scoped"] else 0) + 1
-        H = pad * 2 + rows * line + self.px(6)
-        c.delete("all")
-        y = pad + line // 2
+        look = self.settings["bar"]["look"]
+        now = datetime.now()
+        age = bm.stale_seconds(d, now, self.official(), self.stale_after())
+        rows = 1
         x = self.chip(c, pad, y, p.name, self.PROVIDER_COLOR.get(p.id, "#555555"))
         label = e["label"] if len(e["label"]) <= self.TIP_LABEL_MAX else e["label"][:self.TIP_LABEL_MAX] + "…"
         c.create_text(x + self.px(8), y, text=label, fill="#ffffff", font=self.font(10, True), anchor="w")
         y += line
         if u:
+            full = {k_: True for k_ in bm.SHOW_KEYS}
             for w in u["windows"]:
-                col = self.rgb(color_for(w["pct"]))
+                v = bm.resolve_value(w, u, now, look, age is not None, full, legacy=True)
+                col = "#8a8a8a" if v["dim"] else self.rgb(color_for(w["pct"], look["warn"], look["danger"]))
                 c.create_text(pad, y, text=w["key"], fill="#c0c0c0", font=self.font(9), anchor="w")
                 bx = pad + self.px(26)
                 bw, bh = self.px(120), self.px(7)
                 c.create_rectangle(bx, y - bh // 2, bx + bw, y + bh // 2, fill="#3a3a3a", outline="", tags=("minibar",))
-                fw = int(bw * min(w["pct"], 100) / 100)
+                fw = int(bw * v["fill"])
                 if fw:
                     c.create_rectangle(bx, y - bh // 2, bx + fw, y + bh // 2, fill=col, outline="", tags=("minibar",))
-                c.create_text(bx + bw + self.px(8), y, text=f"{w['pct']:.0f}%", fill=col, font=self.font(10, True), anchor="w")
-                c.create_text(bx + bw + self.px(48), y, text=t("tt_reset", t=fmt_reset(w["resets_at"])), fill="#9a9a9a", font=self.font(8), anchor="w")
+                c.create_text(bx + bw + self.px(8), y, text=v["pct_text"], fill=col, font=self.font(10, True), anchor="w")
+                rtxt = t("tt_reset_passed") if v["estimated"] else t("tt_reset", t=bm.fmt_reset(w["resets_at"], look["reset"], now))
+                c.create_text(bx + bw + self.px(48), y, text=rtxt, fill="#9a9a9a", font=self.font(8), anchor="w")
                 y += line
+                rows += 1
             if u.get("scoped") and self.settings["show_scoped"]:
                 x = pad
                 for s_ in u["scoped"]:
-                    x = self.chip(c, x, y, f"{s_['model']} {s_['pct']:.0f}%", "#333333", fg=self.rgb(color_for(s_["pct"]))) + self.px(6)
+                    x = self.chip(c, x, y, f"{s_['model']} {s_['pct']:.0f}%", "#333333",
+                                  fg=self.rgb(color_for(s_["pct"], look["warn"], look["danger"]))) + self.px(6)
                 y += line
+                rows += 1
         else:
             msg = t("tt_error", err=tr_error(d["error"])) if d.get("error") else t("tt_loading")
             if d.get("error") and d.get("next_try"):
                 msg += "  " + t("tt_next_try", time=d["next_try"].strftime("%H:%M"))
             c.create_text(pad, y, text=msg, fill="#e0a030" if d.get("error") else "#9a9a9a", font=self.font(9), anchor="w")
             y += line
+            rows += 1
+        relogin_err = bool(d.get("error") and str(d["error"]).split(" ")[0] in self.RELOGIN_ERRORS and p.login_args)
+        if relogin_err:
+            c.create_text(pad, y, text="⚠ " + t("tt_relogin_hint"), fill="#e0a030", font=self.font(8), anchor="w")
+            y += line
+            rows += 1
         # 마지막 줄: 플랜 칩 + 조회/오류/공식
         x = pad
-        try:
-            plan = p.info(e["path"]).get("plan")
-        except Exception:
-            plan = None
+        plan = self.entry_info(e).get("plan")
         if plan:
             x = self.chip(c, x, y, str(plan), "#2f3b52", fg="#cfe0ff") + self.px(8)
-        if d.get("error") and u:
+        if d.get("error") and u and not relogin_err:     # 만료는 위 «다시 로그인» 줄이 말해 주므로 여기엔 마지막 값 나이만
             msg = t("tt_error", err=tr_error(d["error"]))
             if d.get("next_try"):
                 msg += "  " + t("tt_next_try", time=d["next_try"].strftime("%H:%M"))
+            elif age is not None:
+                msg += "  · " + t("tt_cached_ago", ago=bm.age_text(age))
             c.create_text(x, y, text=msg, fill="#e0a030", font=self.font(8), anchor="w")
         elif self.official() and d.get("saved_at"):
-            age = int((datetime.now() - d["saved_at"]).total_seconds() // 60)
-            c.create_text(x, y, text=t("tt_official_ago", m=age) if age >= 1 else t("tt_official"), fill="#9a9a9a", font=self.font(8), anchor="w")
+            m = int((now - d["saved_at"]).total_seconds() // 60)
+            c.create_text(x, y, text=t("tt_official_ago", m=m) if m >= 1 else t("tt_official"), fill="#9a9a9a", font=self.font(8), anchor="w")
+        elif age is not None:
+            c.create_text(x, y, text=t("tt_cached_ago", ago=bm.age_text(age)), fill="#9a9a9a", font=self.font(8), anchor="w")
         elif d.get("last_ok"):
             c.create_text(x, y, text=t("tt_fetched_only", time=d["last_ok"].strftime("%H:%M:%S")), fill="#9a9a9a", font=self.font(8), anchor="w")
-        bb = c.bbox("all")
-        W = max(self.px(self.TIP_W_MIN), min(self.px(self.TIP_W_MAX), (bb[2] if bb else 0) + self.px(14)))
-        card = c.create_polygon(*rounded_points(1, 1, W - 1, H - 1, self.px(9)), fill="#1e1e1e", outline="#444444", width=1, smooth=False, tags=("card",))
-        c.tag_lower(card)
-        return W, H
+        return y, rows + 1
 
     def place_tooltip(self, x_root, y_root=None):
         if not self.tooltip:
@@ -1246,13 +1425,20 @@ class StatusBar:
             self.tooltip = None
 
     def check_alerts(self):
+        """80% / 95% 알림 1회 — 계정(acct) 단위라 같은 계정이 여러 항목·여러 줄에 있어도 한 번만.
+        오래된 값(만료 계정의 캐시)·리셋이 지난 창으로는 알리지 않는다."""
+        now = datetime.now()
         for e in self.enabled_entries():
-            u = (self.data.get(entry_key(e)) or {}).get("usage")
-            if not u:
+            d = self.data.get(entry_key(e)) or {}
+            u = d.get("usage")
+            if not u or bm.stale_seconds(d, now, self.official(), self.stale_after()) is not None:
                 continue
             for w in u["windows"]:
+                resets = bm.naive(w.get("resets_at"))
+                if resets and resets <= now:
+                    continue
                 step = max((s for s in ALERT_STEPS if w["pct"] >= s), default=0)
-                k = (entry_key(e), w["key"])
+                k = (e.get("acct") or entry_key(e), w["key"])
                 if step and self.alerted.get(k) != step:
                     self.notify(t("alert_limit", label=f"{get_provider(e['provider']).short} {e['label']}",
                                   window=w["key"], pct=f"{w['pct']:.0f}", reset=fmt_reset(w["resets_at"])))
@@ -1285,15 +1471,20 @@ class StatusBar:
     }
 
     # --- 폼 ↔ 설정 ---
-    def form_settings(self):
-        """설정 창의 현재 컨트롤 값을 설정 dict 로."""
+    def form_entries(self):
         entries = []
         for r in self.rows:
             p = get_provider(r["provider"])
             entries.append({"provider": r["provider"], "path": r["path"],
                             "label": r["label"].get().strip() or p.label(r["path"]),
                             "enabled": r["enabled"].get(),
-                            "windows": {"5h": r["w5h"].get(), "7d": r["w7d"].get()}})
+                            "windows": {"5h": r["w5h"].get(), "7d": r["w7d"].get()},
+                            "alt_paths": list(r.get("alt_paths") or []), "acct": r.get("acct") or ""})
+        return entries
+
+    def form_settings(self):
+        """설정 창의 현재 컨트롤 값을 설정 dict 로."""
+        entries = self.form_entries()
         try:
             slide_sec = max(5, min(3600, int(self.v_slide_sec.get())))
         except Exception:
@@ -1301,8 +1492,11 @@ class StatusBar:
         names = [t("lang_auto")] + [LANG_NAMES[c] for c in SUPPORTED]
         language = self.lang_codes[names.index(self.v_lang.get())] if self.v_lang.get() in names else "auto"
         fixed = next((k for k, n in self.fixed_choices() if n == self.v_fixed.get()), "")
+        discovered = set(self.settings.get("discovered") or [])
+        discovered |= {f"{e['provider']}|{acc.norm(p)}" for e in entries for p in acc.entry_paths(e)}
         return {
             "entries": entries, "display_mode": self.v_mode.get(), "slide_sec": slide_sec, "fixed_entry": fixed,
+            "bar": self.bar_form_value(entries),
             "show_scoped": self.v_scoped.get(),
             "style": {"label": self.v_label.get(), "bars": self.v_bars.get(), "label_color": self.v_label_color.get()},
             "placement": self.v_placement.get(), "overflow_policy": self.v_overflow.get(),
@@ -1310,11 +1504,16 @@ class StatusBar:
             "language": language, "data_source": self.v_ds.get(),
             "official_hide_unsupported": self.v_hide.get(),
             "seen_providers": [p.id for p in PROVIDERS],
+            "discovered": sorted(discovered),
         }
 
     def fixed_choices(self):
-        return [(entry_key(r), f"{get_provider(r['provider']).short} · {r['label'].get().strip() or get_provider(r['provider']).label(r['path'])}")
-                for r in self.rows]
+        """«하나 고정» 콤보: 지금 폼에서 그려질 블록들 (auto 면 켜진 계정마다 하나 — id 가 항목 키라 이전 설정과 맞는다)."""
+        entries = self.form_entries()
+        bar = self.bar_form_value(entries)
+        by = {entry_key(e): e for e in entries}
+        blks = bm.blocks_for(bar, [e for e in entries if e["enabled"]], entry_key)
+        return [(b["id"], bm.block_name(b, by, lambda e: get_provider(e["provider"]).short)) for b in blks]
 
     def snapshot(self):
         return json.dumps(self.form_settings(), sort_keys=True, ensure_ascii=False) + f"|auto={self.v_auto.get()}"
@@ -1349,18 +1548,18 @@ class StatusBar:
             out[k] = {"usage": {"windows": wins, "scoped": list(sm["scoped"]), "fetched_at": now}, "error": None, "saved_at": None}
         return out
 
-    def render_preview(self, canvas, settings, height, mode=None, entries=None):
+    def render_preview(self, canvas, settings, height, mode=None, entries=None, data=None):
         """폼 설정으로 캔버스에 바를 그린다 (다크 팔레트 고정). 필요한 폭을 돌려준다."""
         ents = entries if entries is not None else [e for e in settings["entries"] if e["enabled"]]
         saved = (self.fg, self.dim, self.track, self.line, self.bg, self.mode)
         self.bg, self.fg, self.dim, self.track, self.line = (32, 32, 32), "#f0f0f0", "#a0a0a0", "#404040", "#505050"
         saved_hit, self.hit = self.hit, "#202021"
-        self._ov = {"settings": settings, "entries": ents, "data": self.preview_data(ents)}
+        self._ov = {"settings": settings, "entries": ents, "data": data if data is not None else self.preview_data(ents)}
         try:
-            vis = self.visible_entries()
+            vis = self.visible_blocks()
             if mode is None:
                 mode = self.tiers(settings)[0]
-            need = self.draw(canvas, mode, height, entries=vis)
+            need = self.draw(canvas, mode, height, blocks=vis)
         finally:
             self._ov = None
             self.fg, self.dim, self.track, self.line, self.bg, self.mode = saved
@@ -1397,6 +1596,8 @@ class StatusBar:
         else:
             self.preview_hint.configure(text=t("preview_hint_nogap"))
         self.highlight_presets(S)
+        self.refresh_layout_cards(S)
+        self.refresh_fixed_combo()
 
     # --- 프리셋 ---
     def preset_matches(self, S, values):
@@ -1488,14 +1689,16 @@ class StatusBar:
         nb = ttk.Notebook(w)
         nb.pack(fill="both", expand=True, padx=14, pady=(6, 0))
         self.nb = nb
-        tabs = [ttk.Frame(nb, padding=(14, 8, 14, 12)) for _ in range(5)]
-        for fr, key in zip(tabs, ("tab_entries", "tab_display", "tab_data", "tab_startup", "tab_about")):
+        tabs = [ttk.Frame(nb, padding=(14, 8, 14, 12)) for _ in range(6)]
+        for fr, key in zip(tabs, ("tab_entries", "tab_layout", "tab_display", "tab_data", "tab_startup", "tab_about")):
             nb.add(fr, text=t(key))
+        self.pending_delete = []
         self.build_tab_entries(tabs[0])
-        self.build_tab_display(tabs[1])
-        self.build_tab_data(tabs[2])
-        self.build_tab_startup(tabs[3], install_mode)
-        self.build_tab_about(tabs[4])
+        self.build_tab_layout(tabs[1])
+        self.build_tab_display(tabs[2])
+        self.build_tab_data(tabs[3])
+        self.build_tab_startup(tabs[4], install_mode)
+        self.build_tab_about(tabs[5])
 
         # 하단 버튼
         bt = ttk.Frame(w, padding=(18, 8, 18, 12))
@@ -1522,52 +1725,66 @@ class StatusBar:
         w.geometry(f"{width}x{height}+{(sw_ - width) // 2}+{max(0, (sh_ - height) // 2 - 30)}")
         w.focus_force()
 
-    # --- 탭 1: 항목 ---
+    # --- 탭 1: 계정 ---
     def build_tab_entries(self, f):
         row = self.section(f, "sec_entries", 0, hint="hint_autodiscover")
         self.rows_frame = ttk.Frame(f)
         self.rows_frame.grid(row=row, column=0, columnspan=4, sticky="ew")
         self.rows = []
         for e in self.settings["entries"]:
-            self.rows.append(self.make_row(e["provider"], e["path"], e["label"], e["enabled"], e["windows"]))
-        self.rebuild_rows()
+            self.rows.append(self.make_row(e["provider"], e["path"], e["label"], e["enabled"], e["windows"],
+                                           e.get("alt_paths"), e.get("acct")))
         btns = ttk.Frame(f)
         btns.grid(row=row + 1, column=0, columnspan=4, sticky="w", pady=(10, 0))
-        ttk.Button(btns, text=t("btn_add_folder"), command=self.add_folder_dialog).pack(side="left")
+        if sys.platform == "win32":
+            ttk.Button(btns, text=t("btn_add_account"), command=self.add_account).pack(side="left")
+        ttk.Button(btns, text=t("btn_add_folder"), command=self.add_folder_dialog).pack(side="left", padx=(6, 0))
         ttk.Button(btns, text=t("btn_rescan"), command=self.rescan).pack(side="left", padx=(6, 0))
+        self.merge_btn = ttk.Button(btns, text=t("btn_merge_same"), command=self.merge_rows)
+        self.merge_btn.pack(side="left", padx=(6, 0))
         ttk.Button(btns, text=t("btn_why_missing"), command=self.open_help).pack(side="left", padx=(6, 0))
-        self.rescan_label = ttk.Label(f, text="", foreground="#404040", font=("Segoe UI", 9))
+        self.rescan_label = ttk.Label(f, text="", foreground="#404040", font=("Segoe UI", 9), wraplength=self.px(690), justify="left")
         self.rescan_label.grid(row=row + 2, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        self.rebuild_rows()
 
-    def make_row(self, provider, path, label, enabled, windows):
-        r = {"provider": provider, "path": path,
+    def make_row(self, provider, path, label, enabled, windows, alt_paths=None, acct=""):
+        r = {"provider": provider, "path": path, "alt_paths": list(alt_paths or []), "acct": acct or "",
              "enabled": self.watch_var(tk.BooleanVar(value=enabled)),
              "label": self.watch_var(tk.StringVar(value=label)),
              "w5h": self.watch_var(tk.BooleanVar(value=windows.get("5h", True))),
              "w7d": self.watch_var(tk.BooleanVar(value=windows.get("7d", True)))}
         return r
 
+    def row_from_entry(self, e):
+        return self.make_row(e["provider"], e["path"], e["label"], e.get("enabled", True), e.get("windows") or {},
+                             e.get("alt_paths"), e.get("acct"))
+
     def row_status(self, r):
-        """(색, 짧은 글)  — 연결됨 / 오류 / 미확인"""
-        p = get_provider(r["provider"])
-        d = self.data.get(f"{r['provider']}|{r['path']}") or {}
-        try:
-            info = p.info(r["path"])
-        except Exception:
-            info = {"connected": False}
-        if d.get("error") or not info.get("connected"):
-            return "#d23f31", t("st_err")
+        """(색, 짧은 글, 만료 여부)  — 연결됨 / 오류 / 만료(마지막 값 N시간 전) / 미확인"""
+        d = self.data.get(entry_key(r)) or {}
+        info = self.entry_info(r)
+        expired = not info.get("connected")
+        if d.get("error") or expired:
+            if d.get("usage"):
+                age = bm.stale_seconds(d, datetime.now(), self.official(), self.stale_after())
+                if age is not None:
+                    txt = t("st_err_cached", ago=bm.age_text(age)) if expired else f"{t('st_err')} {bm.age_text(age)}"
+                    return "#d23f31", txt, expired
+            return "#d23f31", t("st_err"), expired
         if d.get("usage") or info.get("connected"):
-            return "#1a7f37", t("st_ok")
-        return "#9a9a9a", t("st_unknown")
+            return "#1a7f37", t("st_ok"), False
+        return "#9a9a9a", t("st_unknown"), False
 
     def rebuild_rows(self):
         for child in self.rows_frame.winfo_children():
             child.destroy()
+        if getattr(self, "merge_btn", None):
+            self.merge_btn.configure(state="normal" if acc.duplicate_groups(self.rows) else "disabled")
         if not self.rows:
             ttk.Label(self.rows_frame, text=t("no_entries_row"), foreground="#a05020", wraplength=self.px(680), justify="left").grid(row=0, column=0, sticky="w")
             self.preview_dirty()
             return
+        dup = {i for g in acc.duplicate_groups(self.rows) for i in g}
         for i, r in enumerate(self.rows):
             p = get_provider(r["provider"])
             card = tk.Frame(self.rows_frame, bg="#ffffff", highlightthickness=1, highlightbackground="#dcdcdc", padx=10, pady=6)
@@ -1575,18 +1792,33 @@ class StatusBar:
             self.rows_frame.columnconfigure(0, weight=1)
             ttk.Checkbutton(card, variable=r["enabled"]).grid(row=0, column=0, rowspan=2, padx=(0, 6))
             tk.Label(card, text=p.name, bg="#ffffff", fg="#808080", font=("Segoe UI", 8), anchor="w", width=16).grid(row=0, column=2, sticky="w")
-            tk.Label(card, text=r["path"], bg="#ffffff", fg="#707070", font=("Segoe UI", 8), anchor="w").grid(row=1, column=2, columnspan=4, sticky="w")
+            tags = []
+            if cc.orca_profile_id(r["path"]) and r["provider"] == "claude_code":
+                tags.append("Orca")
+            if acc.is_managed(r["path"], CONFIG_DIR):
+                tags.append(t("tag_app_folder"))
+            if len(acc.entry_paths(r)) > 1:
+                tags.append(t("tag_more_folders", n=len(acc.entry_paths(r)) - 1))
+            if i in dup:
+                tags.append(t("tag_same_account"))
+            col, txt, expired = self.row_status(r)
+            relogin = expired and bool(p.login_args) and sys.platform == "win32"
+            path_txt = short_path(r["path"]) + (f"   [{' · '.join(tags)}]" if tags else "")
+            tk.Label(card, text=path_txt, bg="#ffffff", fg="#707070", font=("Segoe UI", 8), anchor="w").grid(
+                row=1, column=2, columnspan=3 if relogin else 4, sticky="w")
             ttk.Entry(card, textvariable=r["label"], width=13).grid(row=0, column=3, sticky="w", padx=(6, 10))
             wf = tk.Frame(card, bg="#ffffff")
             wf.grid(row=0, column=4, sticky="w")
             ttk.Checkbutton(wf, text="5h", variable=r["w5h"]).pack(side="left")
             ttk.Checkbutton(wf, text="7d", variable=r["w7d"]).pack(side="left", padx=(4, 0))
-            col, txt = self.row_status(r)
             sf = tk.Frame(card, bg="#ffffff")
             sf.grid(row=0, column=5, sticky="w", padx=(12, 0))
             tk.Canvas(sf, width=10, height=10, bg="#ffffff", highlightthickness=0).pack(side="left")
             sf.winfo_children()[0].create_oval(1, 1, 9, 9, fill=col, outline=col)
             tk.Label(sf, text=txt, bg="#ffffff", fg=col, font=("Segoe UI", 8)).pack(side="left", padx=(4, 0))
+            if relogin:                                 # 상태 글 바로 아래 — 행 폭을 늘리지 않는다
+                ttk.Button(card, text=t("btn_relogin"), command=lambda r=r: self.relogin(r)).grid(
+                    row=1, column=5, sticky="w", padx=(12, 0), pady=(2, 0))
             right = tk.Frame(card, bg="#ffffff")
             right.grid(row=0, column=6, rowspan=2, sticky="e", padx=(12, 0))
             card.columnconfigure(6, weight=1)
@@ -1596,9 +1828,22 @@ class StatusBar:
                            command=lambda r=r: self.toggle_statusline(r)).pack(side="left", padx=(0, 8))
             ttk.Button(right, text="▲", width=2, command=lambda r=r: self.move_row(r, -1)).pack(side="left")
             ttk.Button(right, text="▼", width=2, command=lambda r=r: self.move_row(r, 1)).pack(side="left")
-            ttk.Button(right, text="✕", width=2, command=lambda r=r: (self.rows.remove(r), self.rebuild_rows())).pack(side="left", padx=(4, 0))
+            ttk.Button(right, text="✕", width=2, command=lambda r=r: self.remove_row(r)).pack(side="left", padx=(4, 0))
         self.refresh_fixed_combo()
+        self.refresh_block_editor_choices()
         self.preview_dirty()
+
+    def remove_row(self, r):
+        """항목 삭제. 앱이 만든 계정 폴더면 «폴더도 지울까요?» — 예를 골라도 실제 삭제는 «저장» 때 (버리면 아무것도 안 지운다)."""
+        if acc.is_managed(r["path"], CONFIG_DIR):
+            ans = messagebox.askyesnocancel(APP_TITLE, t("remove_managed_confirm", path=r["path"]), parent=self.settings_win)
+            if ans is None:
+                return
+            if ans:
+                self.pending_delete.append(r["path"])
+        self.rows.remove(r)
+        self.purge_block_lines({entry_key(x) for x in self.rows})
+        self.rebuild_rows()
 
     def move_row(self, r, delta):
         i = self.rows.index(r)
@@ -1606,6 +1851,330 @@ class StatusBar:
         if 0 <= j < len(self.rows):
             self.rows[i], self.rows[j] = self.rows[j], self.rows[i]
             self.rebuild_rows()
+
+    def merge_rows(self):
+        """같은 계정(acct)의 항목을 첫 항목 하나로 — 나머지 폴더는 그 항목의 다른 폴더가 되고, 바 구성의 줄도 옮겨 단다."""
+        groups = acc.duplicate_groups(self.rows)
+        if not groups:
+            return
+        remap, drop = {}, set()
+        for ix in groups:
+            keep = self.rows[ix[0]]
+            for i in ix[1:]:
+                r = self.rows[i]
+                for p_ in acc.entry_paths(r):
+                    if acc.norm(p_) not in {acc.norm(q) for q in acc.entry_paths(keep)}:
+                        keep["alt_paths"].append(p_)
+                if r["enabled"].get():
+                    keep["enabled"].set(True)
+                remap[entry_key(r)] = entry_key(keep)
+                drop.add(i)
+        self.rows = [r for i, r in enumerate(self.rows) if i not in drop]
+        for bf in getattr(self, "bar_blocks", []):
+            for lf in bf["lines"]:
+                lf["account"] = remap.get(lf["account"], lf["account"])
+        self.rebuild_rows()
+        self.rebuild_block_editor()
+        self.rescan_label.configure(text=t("merged_n", n=len(drop)))
+
+    # --- 탭 2: 바 구성 (블록 → 줄) ---
+    LAYOUT_SAMPLE = [{"provider": "claude_code", "path": "sample-a", "label": "work", "enabled": True, "windows": {}},
+                     {"provider": "claude_code", "path": "sample-b", "label": "home", "enabled": True, "windows": {}},
+                     {"provider": "codex", "path": "sample-c", "label": "team", "enabled": True, "windows": {}}]
+
+    def build_tab_layout(self, f):
+        bar = self.settings["bar"]
+        look = bar["look"]
+        self.v_layout = self.watch_var(tk.StringVar(value=bar["layout"]))
+        self.v_reset_fmt = self.watch_var(tk.StringVar(value=look["reset"]))
+        self.v_bar_w = self.watch_var(tk.StringVar(value=str(look["bar_w"])))
+        self.v_font = self.watch_var(tk.StringVar(value=str(look["font"])))
+        self.v_warn = self.watch_var(tk.StringVar(value=str(look["warn"])))
+        self.v_danger = self.watch_var(tk.StringVar(value=str(look["danger"])))
+        self.bar_blocks = [self.make_block_form(b) for b in bar["blocks"]]
+
+        row = self.section(f, "sec_layout_presets", 0, hint="layout_presets_hint")
+        grid = ttk.Frame(f)
+        grid.grid(row=row, column=0, columnspan=4, sticky="ew")
+        self.layout_cards = []
+        for i, name in enumerate(bm.PRESETS):
+            card = tk.Frame(grid, bg="#ffffff", highlightthickness=1, highlightbackground="#d0d0d0", cursor="hand2", padx=6, pady=4)
+            card.grid(row=i // 3, column=i % 3, padx=(0, 8) if i % 3 < 2 else 0, pady=(0, 8), sticky="nsew")
+            grid.columnconfigure(i % 3, weight=1)
+            cv = tk.Canvas(card, width=self.px(214), height=self.h, bg="#202020", highlightthickness=0, bd=0)
+            cv.pack(anchor="w")
+            row_ = tk.Frame(card, bg="#ffffff")
+            row_.pack(anchor="w", fill="x", pady=(3, 0))
+            tk.Label(row_, text=t(f"lp_{name}"), bg="#ffffff", font=("Segoe UI", 9, "bold"), anchor="w").pack(side="left")
+            tk.Label(card, text=t(f"lp_{name}_desc"), bg="#ffffff", fg="#707070", font=("Segoe UI", 8), anchor="w",
+                     wraplength=self.px(214), justify="left").pack(anchor="w")
+            for wdg in (card, cv, row_, *row_.winfo_children(), *card.winfo_children()):
+                wdg.bind("<Button-1>", lambda e, n=name: self.apply_layout_preset(n))
+            self.layout_cards.append((name, card, cv))
+
+        row = self.section(f, "sec_layout", row + 1, hint="layout_hint")
+        mf = ttk.Frame(f)
+        mf.grid(row=row, column=0, columnspan=4, sticky="w")
+        for val in bm.LAYOUTS:
+            ttk.Radiobutton(mf, text=t(f"layout_{val}"), variable=self.v_layout, value=val,
+                            command=self.on_layout_mode).pack(side="left", padx=(0, 14))
+        # 블록 편집기 (스크롤)
+        outer = tk.Frame(f, bg="#f3f3f3", highlightthickness=1, highlightbackground="#dcdcdc")
+        outer.grid(row=row + 1, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        self.blocks_canvas = tk.Canvas(outer, height=self.px(210), bg="#f3f3f3", highlightthickness=0, bd=0)
+        sb = ttk.Scrollbar(outer, orient="vertical", command=self.blocks_canvas.yview)
+        self.blocks_canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.blocks_canvas.pack(side="left", fill="both", expand=True)
+        self.blocks_frame = tk.Frame(self.blocks_canvas, bg="#f3f3f3")
+        self.blocks_canvas.create_window((0, 0), window=self.blocks_frame, anchor="nw")
+        self.blocks_frame.bind("<Configure>", lambda e: self.blocks_canvas.configure(scrollregion=self.blocks_canvas.bbox("all")))
+        wheel = lambda e: self.blocks_canvas.yview_scroll(int(-e.delta / 120), "units")
+        self.blocks_canvas.bind("<Enter>", lambda e: self.blocks_canvas.bind_all("<MouseWheel>", wheel))
+        self.blocks_canvas.bind("<Leave>", lambda e: self.blocks_canvas.unbind_all("<MouseWheel>"))
+        bt = ttk.Frame(f)
+        bt.grid(row=row + 2, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        self.add_block_btn = ttk.Button(bt, text=t("btn_add_block"), command=self.add_block)
+        self.add_block_btn.pack(side="left")
+        ttk.Label(bt, text=t("layout_text_hint"), foreground="#808080", font=("Segoe UI", 8)).pack(side="left", padx=(10, 0))
+
+        row = self.section(f, "sec_layout_look", row + 3)
+        lf = ttk.Frame(f)
+        lf.grid(row=row, column=0, columnspan=4, sticky="w")
+        ttk.Label(lf, text=t("look_reset")).pack(side="left")
+        for val in bm.RESET_FORMATS:
+            ttk.Radiobutton(lf, text=t(f"look_reset_{val}"), variable=self.v_reset_fmt, value=val).pack(side="left", padx=(8, 0))
+        lf2 = ttk.Frame(f)
+        lf2.grid(row=row + 1, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        for key, var, lo, hi, step, unit in (("look_bar_w", self.v_bar_w, *bm.BAR_W_RANGE, 10, "px"),
+                                             ("look_font", self.v_font, *bm.FONT_RANGE, 5, "%"),
+                                             ("look_warn", self.v_warn, 1, 99, 5, "%"),
+                                             ("look_danger", self.v_danger, 2, 100, 5, "%")):
+            ttk.Label(lf2, text=t(key)).pack(side="left", padx=(0, 4))
+            ttk.Spinbox(lf2, from_=lo, to=hi, increment=step, width=5, textvariable=var).pack(side="left")
+            ttk.Label(lf2, text=unit, foreground="#808080").pack(side="left", padx=(2, 14))
+        self.rebuild_block_editor()
+
+    def make_line_form(self, ln):
+        return {"account": ln["account"], "metric": ln["metric"],
+                "text": self.watch_var(tk.StringVar(value=ln.get("text") or "")),
+                "show": {k: self.watch_var(tk.BooleanVar(value=ln["show"].get(k, True))) for k in bm.SHOW_KEYS}}
+
+    def make_block_form(self, b):
+        return {"id": b["id"], "label": self.watch_var(tk.StringVar(value=b.get("label") or "")),
+                "tail": self.watch_var(tk.BooleanVar(value=b.get("tail", False))),
+                "lines": [self.make_line_form(ln) for ln in b["lines"]]}
+
+    def bar_form_value(self, entries=None):
+        """바 구성 탭의 값 → settings["bar"] (정리·없는 계정 줄 제거까지)."""
+        if not hasattr(self, "v_layout"):
+            return self.settings["bar"]
+        entries = entries if entries is not None else self.form_entries()
+        look = bm.sanitize_look({"reset": self.v_reset_fmt.get(), "bar_w": self.v_bar_w.get(), "font": self.v_font.get(),
+                                 "warn": self.v_warn.get(), "danger": self.v_danger.get()})
+        blocks = [{"id": bf["id"], "label": bf["label"].get(), "tail": bf["tail"].get(),
+                   "lines": [{"account": lf["account"], "metric": lf["metric"], "text": lf["text"].get(),
+                              "show": {k: v.get() for k, v in lf["show"].items()}} for lf in bf["lines"]]}
+                  for bf in self.bar_blocks]
+        bar = bm.sanitize_bar({"layout": self.v_layout.get(), "blocks": blocks, "look": look})
+        return bm.drop_accounts(bar, {entry_key(e) for e in entries})
+
+    def account_choices(self):
+        return [(entry_key(r), f"{get_provider(r['provider']).short} · {r['label'].get().strip() or r['path']}") for r in self.rows]
+
+    def metric_choices(self):
+        return bm.metric_choices(self.data)
+
+    def rebuild_block_editor(self):
+        if not getattr(self, "blocks_frame", None):
+            return
+        for child in self.blocks_frame.winfo_children():
+            child.destroy()
+        custom = self.v_layout.get() == "custom"
+        self.add_block_btn.configure(state="normal" if custom and len(self.bar_blocks) < bm.MAX_BLOCKS else "disabled")
+        if not custom:
+            tk.Label(self.blocks_frame, text=t("layout_auto_note"), bg="#f3f3f3", fg="#606060", font=("Segoe UI", 9),
+                     wraplength=self.px(660), justify="left").pack(anchor="w", padx=10, pady=10)
+            return
+        accs, mets = self.account_choices(), self.metric_choices()
+        self._combos = []
+        for bi, bf in enumerate(self.bar_blocks):
+            card = tk.Frame(self.blocks_frame, bg="#ffffff", highlightthickness=1, highlightbackground="#dcdcdc", padx=8, pady=4)
+            card.pack(fill="x", padx=6, pady=(6, 0))
+            head = tk.Frame(card, bg="#ffffff")
+            head.pack(fill="x")
+            tk.Label(head, text=t("block_n", n=bi + 1), bg="#ffffff", font=("Segoe UI", 9, "bold")).pack(side="left")
+            tk.Label(head, text=t("block_label"), bg="#ffffff", fg="#707070", font=("Segoe UI", 8)).pack(side="left", padx=(10, 2))
+            ttk.Entry(head, textvariable=bf["label"], width=12).pack(side="left")
+            ttk.Checkbutton(head, text=t("block_tail"), variable=bf["tail"]).pack(side="left", padx=(10, 0))
+            for txt, cmd in (("✕", lambda b=bf: self.remove_block(b)), ("▼", lambda b=bf: self.move_block(b, 1)),
+                             ("▲", lambda b=bf: self.move_block(b, -1))):
+                ttk.Button(head, text=txt, width=2, command=cmd).pack(side="right")
+            for li, lf in enumerate(bf["lines"]):
+                lr = tk.Frame(card, bg="#ffffff")
+                lr.pack(fill="x", pady=(3, 0))
+                tk.Label(lr, text=f"{li + 1}", bg="#ffffff", fg="#909090", width=2).pack(side="left")
+                ca = ttk.Combobox(lr, values=[n for _, n in accs], state="readonly", width=18)
+                ca.pack(side="left")
+                ia = next((i for i, (k, _) in enumerate(accs) if k == lf["account"]), -1)
+                if ia >= 0:
+                    ca.current(ia)
+                ca.bind("<<ComboboxSelected>>", lambda e, lf=lf, c=ca: self.on_line_account(lf, c))
+                cm = ttk.Combobox(lr, values=[n for _, n in mets], state="readonly", width=11)
+                cm.pack(side="left", padx=(4, 0))
+                im = next((i for i, (k, _) in enumerate(mets) if k == lf["metric"]), -1)
+                if im >= 0:
+                    cm.current(im)
+                else:
+                    cm.set(bm.metric_name(lf["metric"]))
+                cm.bind("<<ComboboxSelected>>", lambda e, lf=lf, c=cm, m=mets: self.on_line_metric(lf, c, m))
+                self._combos.append((ca, cm, lf))
+                ttk.Entry(lr, textvariable=lf["text"], width=12).pack(side="left", padx=(4, 0))
+                for k in bm.SHOW_KEYS:
+                    ttk.Checkbutton(lr, text=t(f"show_{k}"), variable=lf["show"][k]).pack(side="left", padx=(4, 0))
+                for txt, cmd in (("✕", lambda b=bf, l_=lf: self.remove_line(b, l_)), ("▼", lambda b=bf, l_=lf: self.move_line(b, l_, 1)),
+                                 ("▲", lambda b=bf, l_=lf: self.move_line(b, l_, -1))):
+                    ttk.Button(lr, text=txt, width=2, command=cmd).pack(side="right")
+            ab = ttk.Button(card, text=t("btn_add_line"), command=lambda b=bf: self.add_line(b))
+            ab.pack(anchor="w", pady=(4, 2))
+            if len(bf["lines"]) >= bm.MAX_LINES:
+                ab.configure(state="disabled")
+        if not self.bar_blocks:
+            tk.Label(self.blocks_frame, text=t("layout_empty"), bg="#f3f3f3", fg="#a05020", font=("Segoe UI", 9)).pack(anchor="w", padx=10, pady=10)
+        self.preview_dirty()
+
+    def refresh_block_editor_choices(self):
+        """계정 라벨·목록이 바뀌면 콤보 글자만 다시 (선택은 키로 유지)."""
+        if not getattr(self, "blocks_frame", None) or not getattr(self, "_combos", None):
+            return
+        accs = self.account_choices()
+        for ca, _cm, lf in self._combos:
+            try:
+                ca.configure(values=[n for _, n in accs])
+                ia = next((i for i, (k, _) in enumerate(accs) if k == lf["account"]), -1)
+                if ia >= 0:
+                    ca.current(ia)
+                else:
+                    ca.set("")
+            except tk.TclError:
+                pass
+
+    def on_line_account(self, lf, combo):
+        accs = self.account_choices()
+        if 0 <= combo.current() < len(accs):
+            lf["account"] = accs[combo.current()][0]
+            self.preview_dirty()
+
+    def on_line_metric(self, lf, combo, mets=None):
+        mets = mets if mets is not None else self.metric_choices()      # 콤보를 만들 때의 목록 (그 뒤 조회로 목록이 늘어도 어긋나지 않게)
+        if 0 <= combo.current() < len(mets):
+            lf["metric"] = mets[combo.current()][0]
+            self.preview_dirty()
+
+    def default_line_account(self, bf=None):
+        if bf and bf["lines"]:
+            return bf["lines"][-1]["account"]
+        on = [r for r in self.rows if r["enabled"].get()] or self.rows
+        return entry_key(on[0]) if on else ""
+
+    def add_block(self):
+        if len(self.bar_blocks) >= bm.MAX_BLOCKS:
+            return
+        acct = self.default_line_account()
+        if not acct:
+            return
+        bid = bm.next_block_id([{"id": b["id"]} for b in self.bar_blocks])
+        self.bar_blocks.append(self.make_block_form(bm.new_block([bm.new_line(acct, "7d")], "", bid)))
+        self.rebuild_block_editor()
+
+    def remove_block(self, bf):
+        self.bar_blocks.remove(bf)
+        self.rebuild_block_editor()
+
+    def move_block(self, bf, delta):
+        i = self.bar_blocks.index(bf)
+        j = i + delta
+        if 0 <= j < len(self.bar_blocks):
+            self.bar_blocks[i], self.bar_blocks[j] = self.bar_blocks[j], self.bar_blocks[i]
+            self.rebuild_block_editor()
+
+    def add_line(self, bf):
+        if len(bf["lines"]) >= bm.MAX_LINES:
+            return
+        acct = self.default_line_account(bf)
+        if acct:
+            bf["lines"].append(self.make_line_form(bm.new_line(acct, "7d")))
+            self.rebuild_block_editor()
+
+    def remove_line(self, bf, lf):
+        bf["lines"].remove(lf)
+        if not bf["lines"]:
+            self.bar_blocks.remove(bf)
+        self.rebuild_block_editor()
+
+    def move_line(self, bf, lf, delta):
+        i = bf["lines"].index(lf)
+        j = i + delta
+        if 0 <= j < len(bf["lines"]):
+            bf["lines"][i], bf["lines"][j] = bf["lines"][j], bf["lines"][i]
+            self.rebuild_block_editor()
+
+    def purge_block_lines(self, valid_keys):
+        for bf in list(getattr(self, "bar_blocks", [])):
+            bf["lines"] = [lf for lf in bf["lines"] if lf["account"] in valid_keys]
+            if not bf["lines"]:
+                self.bar_blocks.remove(bf)
+        self.rebuild_block_editor()
+
+    def on_layout_mode(self):
+        """«직접 구성» 으로 처음 바꾸면 지금 자동 모습(계정마다 블록)에서 시작한다."""
+        if self.v_layout.get() == "custom" and not self.bar_blocks:
+            ents = [e for e in self.form_entries() if e["enabled"]]
+            blocks = bm.materialize_auto(ents, entry_key, self.data, self.v_scoped.get() if hasattr(self, "v_scoped") else True,
+                                         self.v_label.get() if hasattr(self, "v_label") else False)
+            self.bar_blocks = [self.make_block_form(b) for b in blocks]
+        self.rebuild_block_editor()
+
+    def apply_layout_preset(self, name):
+        ents = [e for e in self.form_entries() if e["enabled"]]
+        bar = bm.preset_bar(name, ents, entry_key, lambda e: get_provider(e["provider"]).short, self.bar_form_value()["look"])
+        if bar["layout"] == "custom":
+            self.bar_blocks = [self.make_block_form(b) for b in bar["blocks"]]
+        self.v_layout.set(bar["layout"])
+        self.rebuild_block_editor()
+
+    def layout_sample_data(self, entries):
+        now = datetime.now().replace(microsecond=0)
+        from datetime import timedelta
+        pcts = ((42.0, 71.0), (12.0, 38.0), (18.0, 64.0))
+        out = {}
+        for i, e in enumerate(entries):
+            p5, p7 = pcts[i % len(pcts)]
+            wins = [{"key": "5h", "pct": p5, "resets_at": now + timedelta(hours=2)}, {"key": "7d", "pct": p7, "resets_at": now + timedelta(days=3)}]
+            out[entry_key(e)] = {"usage": {"windows": wins, "scoped": [], "fetched_at": now}, "error": None, "saved_at": None}
+        return out
+
+    def refresh_layout_cards(self, S):
+        """원클릭 프리셋 카드: 지금 켜진 계정(없으면 예시 계정 3개)을 그 프리셋으로 그린 그림 + 지금 구성과 같으면 강조."""
+        if not getattr(self, "layout_cards", None):
+            return
+        ents = [e for e in S["entries"] if e["enabled"]]
+        data = None
+        if not ents:
+            ents = [dict(e) for e in self.LAYOUT_SAMPLE]
+            data = self.layout_sample_data(ents)
+        short = lambda e: get_provider(e["provider"]).short
+        for name, card, cv in self.layout_cards:
+            pb = bm.preset_bar(name, ents, entry_key, short, S["bar"]["look"])
+            S2 = dict(S)
+            S2["bar"] = pb
+            S2["display_mode"] = "all"
+            try:
+                self.render_preview(cv, S2, int(cv["height"]), entries=ents, data=data)
+            except Exception as e:
+                applog.warn("layout_card", e)
+            on = bool(S["entries"]) and bm.same_layout(S["bar"], pb)
+            card.configure(highlightbackground="#3b82f6" if on else "#d0d0d0", highlightthickness=2 if on else 1)
 
     def refresh_fixed_combo(self):
         if not getattr(self, "fixed_combo", None) or not self.fixed_combo.winfo_exists():
@@ -1744,8 +2313,9 @@ class StatusBar:
         ttk.Label(f, text=t("app_desc"), foreground="#606060", wraplength=self.px(690), justify="left").grid(row=1, column=0, columnspan=4, sticky="w", pady=(2, 0))
         ttk.Label(f, text=" · ".join(p.name for p in PROVIDERS), foreground="#808080", font=("Segoe UI", 9)).grid(row=2, column=0, columnspan=4, sticky="w", pady=(6, 0))
         row = self.section(f, "about_transparency", 3)
-        for i, key in enumerate(("about_reads", "about_sends", "about_stores")):
+        for i, key in enumerate(("about_reads", "about_sends", "about_stores", "about_stores_cache", "about_launches")):
             ttk.Label(f, text="•  " + t(key), wraplength=self.px(690), justify="left").grid(row=row + i, column=0, columnspan=4, sticky="w", pady=(0, 3))
+        row += 2
         links = ttk.Frame(f)
         links.grid(row=row + 3, column=0, columnspan=4, sticky="w", pady=(10, 0))
         for key, url in (("link_readme", README_URL), ("menu_support", SUPPORT_URL)):
@@ -1794,6 +2364,16 @@ class StatusBar:
         self.rebuild_rows()
         self.fill_status()
 
+    def add_found_row(self, p, d):
+        """폴더 하나를 폼 목록에 → ("known" | "attached" | "added", 행). 같은 계정이면 그 행의 다른 폴더로 붙인다."""
+        view = list(self.rows)
+        st, e = acc.add_found(view, p, d)
+        if st == "added":
+            r = self.row_from_entry(e)
+            self.rows.append(r)
+            return st, r
+        return st, e
+
     def add_folder_dialog(self):
         p = self.pick_provider()
         if not p:
@@ -1803,25 +2383,27 @@ class StatusBar:
         if not d:
             return
         d = os.path.abspath(d)
-        if any(r["provider"] == p.id and os.path.normcase(r["path"]) == os.path.normcase(d) for r in self.rows):
+        if (p.id, acc.norm(d)) in acc.known_dirs(self.rows):
             messagebox.showinfo(APP_TITLE, t("dup_folder"), parent=self.settings_win)
             return
         if not os.path.isfile(os.path.join(d, p.cred_file)):
             if not messagebox.askyesno(APP_TITLE, t("no_cred_confirm", file=p.cred_file, name=p.name), parent=self.settings_win):
                 return
-        self.rows.append(self.make_row(p.id, d, p.label(d), True, {}))
+        st, r = self.add_found_row(p, d)
+        if st == "attached":
+            messagebox.showinfo(APP_TITLE, t("attached_same_account", label=r["label"].get()), parent=self.settings_win)
         self.rebuild_rows()
 
-    def pick_provider(self):
-        """«폴더 추가…» 앞에 어느 서비스인지 고르는 작은 대화상자."""
+    def pick_provider(self, title_key="pick_provider_title", body_key="pick_provider_body"):
+        """«폴더 추가…»·«계정 추가…» 앞에 어느 서비스인지 고르는 작은 대화상자."""
         dlg = tk.Toplevel(self.settings_win)
-        dlg.title(t("pick_provider_title"))
+        dlg.title(t(title_key))
         dlg.transient(self.settings_win)
         dlg.attributes("-topmost", True)
         dlg.resizable(False, False)
         fr = ttk.Frame(dlg, padding=16)
         fr.pack()
-        ttk.Label(fr, text=t("pick_provider_body")).pack(anchor="w", pady=(0, 8))
+        ttk.Label(fr, text=t(body_key)).pack(anchor="w", pady=(0, 8))
         v = tk.StringVar(value=PROVIDERS[0].id)
         for p in PROVIDERS:
             ttk.Radiobutton(fr, text=f"{p.name}  ({p.cred_file})", variable=v, value=p.id).pack(anchor="w")
@@ -1837,15 +2419,144 @@ class StatusBar:
         return get_provider(v.get()) if result["ok"] else None
 
     def rescan(self):
-        known = {(r["provider"], os.path.normcase(r["path"])) for r in self.rows}
-        added = 0
-        for p in PROVIDERS:
-            for d in p.discover():
-                if (p.id, os.path.normcase(d)) not in known:
-                    self.rows.append(self.make_row(p.id, d, p.label(d), True, {}))
-                    added += 1
+        """«다시 탐색» — 사용자가 누른 것이므로 전에 지운 계정도 다시 붙인다. 같은 계정의 폴더는 그 항목에 붙인다."""
+        added = attached = 0
+        for p in discovery_providers():
+            try:
+                found = p.discover_sources()
+            except Exception:
+                found = []
+            for d, _src in found:
+                st, _ = self.add_found_row(p, d)
+                added += st == "added"
+                attached += st == "attached"
         self.rebuild_rows()
-        self.rescan_label.configure(text=t("rescan_found", n=added) if added else t("rescan_none"))
+        msg = t("rescan_found", n=added) if added else t("rescan_none")
+        if attached:
+            msg += "  " + t("rescan_attached", n=attached)
+        self.rescan_label.configure(text=msg)
+
+    # --- «계정 추가» · «다시 로그인» : 공식 CLI 로그인을 새 터미널에서 (앱은 자격증명을 다루지 않는다) ---
+    def add_account(self):
+        p = self.pick_provider(title_key="add_account_title", body_key="add_account_body")
+        if not p:
+            return
+        if not shutil.which(p.cli_name):
+            messagebox.showwarning(APP_TITLE, t("login_cli_missing", cli=p.cli_name, name=p.name,
+                                                cmd=acc.manual_login_command(p, os.path.join(acc.accounts_dir(CONFIG_DIR), p.cli_name + "-…"))),
+                                   parent=self.settings_win)
+            return
+        if not messagebox.askokcancel(APP_TITLE, t("add_account_confirm", name=p.name, dir=acc.accounts_dir(CONFIG_DIR),
+                                                   cmd=f"{p.cli_name} {' '.join(p.login_args)}", var=p.env_var), parent=self.settings_win):
+            return
+        try:
+            folder = acc.make_managed_dir(CONFIG_DIR, p)
+        except Exception as e:
+            messagebox.showerror(APP_TITLE, t("login_failed", e=e), parent=self.settings_win)
+            return
+        self.start_login(p, folder, new=True)
+
+    def relogin(self, r):
+        p = get_provider(r["provider"])
+        folder = r["path"]
+        note = t("relogin_orca_note") if (p.id == "claude_code" and cc.orca_profile_id(folder)) else ""
+        if not messagebox.askokcancel(APP_TITLE, t("relogin_confirm", name=p.name, label=r["label"].get(), dir=folder,
+                                                   cmd=f"{p.cli_name} {' '.join(p.login_args)}", var=p.env_var) + note,
+                                      parent=self.settings_win):
+            return
+        self.start_login(p, folder, new=False)
+
+    def start_login(self, p, folder, new):
+        spec = acc.login_spec(p, folder, message=t("login_console_msg", name=p.name, dir=folder), title=f"{APP_TITLE} — {p.name}")
+        if spec is None:
+            messagebox.showwarning(APP_TITLE, t("login_cli_missing", cli=p.cli_name, name=p.name, cmd=acc.manual_login_command(p, folder)),
+                                   parent=self.settings_win)
+            if new:
+                self.cleanup_empty_managed(folder)
+            return
+        stamp = acc.cred_stamp(p, folder)
+        try:
+            proc = acc.launch_login(spec)
+        except Exception as e:
+            messagebox.showerror(APP_TITLE, t("login_failed", e=e), parent=self.settings_win)
+            if new:
+                self.cleanup_empty_managed(folder)
+            return
+        job = {"p": p, "folder": folder, "new": new, "stamp": stamp, "proc": proc, "t0": time.time(), "seen": False}
+        self.logins.append(job)
+        if getattr(self, "rescan_label", None) and self.settings_win:
+            self.rescan_label.configure(text=t("login_waiting", name=p.name))
+        self.root.after(LOGIN_WATCH_MS, lambda: self.watch_login(job))
+
+    def cleanup_empty_managed(self, folder):
+        """방금 만든 빈 폴더만 조용히 지운다 (안에 뭐라도 있으면 남긴다)."""
+        try:
+            if acc.is_managed(folder, CONFIG_DIR) and not os.listdir(folder):
+                os.rmdir(folder)
+        except Exception as e:
+            applog.warn("cleanup_empty_managed", e)
+
+    def watch_login(self, job):
+        """로그인 파일이 생기거나 바뀌면 성공(한 박자 더 기다려 계정 정보 파일까지 쓰이게), 터미널이 먼저 닫히면 중단."""
+        p, folder = job["p"], job["folder"]
+        if job not in self.logins:
+            return
+        if acc.login_finished(p, folder, job["stamp"]):
+            if job["seen"]:
+                self.logins.remove(job)
+                self.login_succeeded(job)
+                return
+            job["seen"] = True
+        elif job["proc"].poll() is not None:
+            self.logins.remove(job)
+            self.login_aborted(job)
+            return
+        elif time.time() - job["t0"] > LOGIN_WATCH_MAX_SEC:
+            self.logins.remove(job)
+            if self.settings_win and getattr(self, "rescan_label", None):
+                self.rescan_label.configure(text=t("login_timeout"))
+            return
+        self.root.after(LOGIN_WATCH_MS, lambda: self.watch_login(job))
+
+    def login_succeeded(self, job):
+        p, folder = job["p"], job["folder"]
+        parent = self.settings_win
+        if job["new"]:
+            if self.settings_win:
+                st, r = self.add_found_row(p, folder)
+                label = r["label"].get() if r else ""
+                self.rebuild_rows()
+            else:
+                st, e = acc.add_found(self.settings["entries"], p, folder)
+                label = e["label"] if e else ""
+                self.settings.setdefault("discovered", [])
+                self.settings["discovered"] = sorted(set(self.settings["discovered"] or []) | {f"{p.id}|{acc.norm(folder)}"})
+                save_settings(self.settings)
+            msg = t("login_attached", label=label) if st == "attached" else t("login_added", name=p.name, label=label)
+        else:
+            msg = t("login_relogin_done", name=p.name)
+        if self.settings_win and getattr(self, "rescan_label", None):
+            self.rescan_label.configure(text=msg)
+        self.notify(msg)
+        for k in list(self.data):
+            if k.startswith(p.id + "|"):
+                self.backoff.ok(k)
+        self.root.after(1500, self.refresh_async)
+        if parent:
+            self.root.after(1600, lambda: self.settings_win and self.rebuild_rows())
+
+    def login_aborted(self, job):
+        p, folder = job["p"], job["folder"]
+        if self.settings_win and getattr(self, "rescan_label", None):
+            self.rescan_label.configure(text=t("login_aborted", name=p.name))
+        if job["new"] and acc.is_managed(folder, CONFIG_DIR):
+            if not os.listdir(folder):
+                self.cleanup_empty_managed(folder)
+            elif messagebox.askyesno(APP_TITLE, t("login_aborted_delete", dir=folder), parent=self.settings_win):
+                try:
+                    acc.remove_managed(folder, CONFIG_DIR)
+                except Exception as e:
+                    applog.warn("remove_managed", e)
 
     def fill_status(self):
         if not self.settings_win or not hasattr(self, "status_label"):
@@ -1853,7 +2564,7 @@ class StatusBar:
         lines = []
         for e in self.settings["entries"]:
             p = get_provider(e["provider"])
-            info = p.info(e["path"])
+            info = self.entry_info(e)
             d = self.data.get(entry_key(e)) or {}
             if info["connected"]:
                 s = t("status_connected", label=e["label"], name=p.name, plan=info["plan"] or "?",
@@ -1864,8 +2575,12 @@ class StatusBar:
                 s += t("status_error", err=tr_error(d["error"]))
                 if d.get("next_try"):
                     s += " " + t("tt_next_try", time=d["next_try"].strftime("%H:%M"))
+                if d.get("usage") and d["usage"].get("fetched_at"):
+                    s += " · " + t("tt_cached_ago", ago=bm.age_text((datetime.now() - d["usage"]["fetched_at"]).total_seconds()))
             elif d.get("last_ok"):
                 s += t("status_last_ok", time=d["last_ok"].strftime("%H:%M:%S"))
+            if len(acc.entry_paths(e)) > 1:
+                s += " · " + t("tag_more_folders", n=len(acc.entry_paths(e)) - 1)
             if p.supports_official and cc.statusline_installed(e["path"]):
                 s += t("status_statusline_on")
             lines.append(s)
@@ -1878,6 +2593,7 @@ class StatusBar:
         lang_changed = new["language"] != self.settings["language"]
         self.settings = new
         save_settings(self.settings)
+        self.apply_pending_deletes()
         try:
             set_autostart(self.v_auto.get())
         except Exception as e:
@@ -1911,6 +2627,25 @@ class StatusBar:
         self.saved_label.configure(text=t("btn_saved"))
         self.root.after(2000, lambda: self.saved_label.configure(text="") if self.settings_win else None)
 
+    def apply_pending_deletes(self):
+        """«저장» 때만: 지운 항목 중 앱이 만든 계정 폴더를 (확인받은 것만) 지운다. 지금 목록이 아직 쓰는 폴더는 건드리지 않는다.
+        그 계정의 사용량 캐시도 남기지 않는다."""
+        keep = {acc.norm(p_) for e in self.settings["entries"] for p_ in acc.entry_paths(e)}
+        for path in self.pending_delete:
+            if acc.norm(path) in keep:
+                continue
+            try:
+                acc.remove_managed(path, CONFIG_DIR)
+            except Exception as e:
+                applog.warn("remove_managed", e)
+                messagebox.showerror(APP_TITLE, t("remove_failed", path=path, e=e), parent=self.settings_win)
+        self.pending_delete = []
+        live = {entry_key(e) for e in self.settings["entries"]}
+        for k in [k for k in self.data if k not in live]:
+            self.data.pop(k, None)
+        self._cache_sig = None
+        self.save_usage_cache(self.settings["entries"])
+
     def close_settings(self, force=False):
         if not self.settings_win:
             return
@@ -1921,8 +2656,16 @@ class StatusBar:
             if r:
                 self.apply_settings(close=True)
                 return
+        self.pending_delete = []                           # 저장하지 않고 닫으면 아무것도 지우지 않는다
+        try:
+            self.settings_win.unbind_all("<MouseWheel>")
+        except Exception:
+            pass
         self.settings_win.destroy()
         self.settings_win = None
+        self.blocks_frame = None
+        self.layout_cards = []
+        self._combos = []
 
     # --- «계정이 안 보여요?» 안내 창 ---
     def open_help(self):
@@ -1948,6 +2691,8 @@ class StatusBar:
             ttk.Label(f, text=t(p.help_key), justify="left", font=("Segoe UI", 10)).pack(anchor="w")
         ttk.Label(f, text=f"■ {t('help_multi_title')}", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(10, 2))
         ttk.Label(f, text=t("help_multi_body"), justify="left", font=("Segoe UI", 10)).pack(anchor="w")
+        ttk.Label(f, text=f"■ {t('help_orca_title')}", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(10, 2))
+        ttk.Label(f, text=t("help_orca_body"), justify="left", font=("Segoe UI", 10)).pack(anchor="w")
         ttk.Button(f, text=t("btn_close"), command=self.close_help).pack(anchor="e", pady=(14, 0))
         w.protocol("WM_DELETE_WINDOW", self.close_help)
         w.update_idletasks()
@@ -1970,6 +2715,18 @@ class StatusBar:
 
     def run(self):
         self.root.mainloop()
+
+
+def short_path(path, limit=46):
+    """설정 창 행에 보일 경로 — 홈은 ~ 로, 길면 가운데를 … 로 (Orca 프로필 경로가 길어 행이 창 밖으로 밀리지 않게)."""
+    p = str(path)
+    home = os.path.expanduser("~")
+    if os.path.normcase(p).startswith(os.path.normcase(home.rstrip("\\/") + os.sep)):
+        p = "~" + p[len(home.rstrip("\\/")):]
+    if len(p) <= limit:
+        return p
+    head = (limit - 1) * 2 // 5
+    return p[:head] + "…" + p[-(limit - 1 - head):]
 
 
 def rounded_points(x0, y0, x1, y1, r, segs=6):

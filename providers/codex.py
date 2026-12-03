@@ -36,26 +36,53 @@ class Codex(Provider):
     usage_page = "https://chatgpt.com/codex/settings/usage"
     supports_official = False
     help_key = "help_codex_body"
+    env_var = "CODEX_HOME"
+    cli_name = "codex"
+    login_args = ("login",)             # `codex login --help` 로 확인 (codex-cli 0.170)
 
-    def discover(self):
-        """CODEX_HOME + 홈의 .codex* 중 auth.json 이 있는 것."""
+    def discover_sources(self):
+        """CODEX_HOME + 홈의 .codex* 중 auth.json 이 있는 것. (Orca 의 Codex 다계정 위치는 확인되지 않아 보지 않는다)"""
         found, seen = [], set()
         home = os.path.expanduser("~")
         cands = []
         if os.environ.get("CODEX_HOME"):
-            cands.append(os.environ["CODEX_HOME"])
+            cands.append((os.environ["CODEX_HOME"], "env"))
         try:
-            cands += [os.path.join(home, n) for n in sorted(os.listdir(home)) if n.startswith(".codex")]
+            cands += [(os.path.join(home, n), "home") for n in sorted(os.listdir(home)) if n.startswith(".codex")]
         except OSError:
             pass
-        for d in cands:
+        for d, src in cands:
             d = os.path.abspath(d)
             key = os.path.normcase(d)
             if key in seen or not os.path.isfile(os.path.join(d, self.cred_file)):
                 continue
             seen.add(key)
-            found.append(d)
+            found.append((d, src))
         return found
+
+    def identity(self, path):
+        """같은 계정 판별 — tokens.account_id(워크스페이스) + JWT 의 chatgpt_user_id(사람). 팀 워크스페이스는 account_id 를
+        여러 사람이 공유하므로 둘을 함께 본다. 모르면 None."""
+        try:
+            tok = _tokens(path)
+        except Exception:
+            return None
+        acc = tok.get("account_id")
+        user = None
+        for jwt in (tok.get("id_token"), tok.get("access_token")):
+            a = (_claims(jwt).get(CLAIM_AUTH) or {}) if jwt else {}
+            user = a.get("chatgpt_user_id") or a.get("user_id")
+            acc = acc or a.get("chatgpt_account_id")
+            if user:
+                break
+        return f"{acc or ''}|{user or ''}" if (acc or user) else None
+
+    def token_expiry(self, path):
+        try:
+            exp = _claims(_tokens(path).get("access_token") or "").get("exp")
+            return datetime.fromtimestamp(float(exp)) if exp else None
+        except Exception:
+            return None
 
     def label(self, path):
         try:

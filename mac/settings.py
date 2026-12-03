@@ -8,6 +8,8 @@ Windows 쪽 함수는 tkinter 를 import 하는 파일 안에 있어 여기서 �
 import json
 import os
 
+import accounts as acc
+import bar_model as bm
 from i18n import SUPPORTED
 from providers import all_providers, get as get_provider
 
@@ -34,6 +36,9 @@ DEFAULT_SETTINGS = {
     "official_hide_unsupported": True,
     "max_width_pt": 0,           # macOS 전용: 메뉴 막대에서 쓸 최대 폭(pt). 0 = 자동(항목이 화면 밖으로 밀리면 감지)
     "seen_providers": [],
+    # Windows 판(v1.4)이 더한 키 — macOS 화면은 아직 쓰지 않지만 저장할 때 지우지 않게 그대로 싣는다
+    "bar": json.loads(json.dumps(bm.DEFAULT_BAR)),
+    "discovered": [],
 }
 PROVIDERS = all_providers()
 
@@ -87,8 +92,10 @@ def load_settings(path=None):
             entries.append({"provider": a["provider"], "path": str(a["path"]),
                             "label": str(a.get("label") or get_provider(a["provider"]).label(a["path"])),
                             "enabled": bool(a.get("enabled", True)),
-                            "windows": {k: bool(v) for k, v in wins.items()}})
+                            "windows": {k: bool(v) for k, v in wins.items()}, **acc.entry_extras(a)})
     s["entries"] = entries
+    s["bar"] = bm.drop_accounts(bm.sanitize_bar(raw.get("bar")), {entry_key(e) for e in entries})
+    s["discovered"] = acc.sanitize_discovered(raw.get("discovered"))   # 이전 판 파일이면 None 그대로 (Windows 가 이행)
     return s
 
 
@@ -120,7 +127,7 @@ def enabled_entries_of(settings):
 
 def merge_discovered(entries, providers=None):
     """제공자들을 자동 탐색해 목록에 없는 계정을 뒤에 붙인다. 새로 붙은 개수."""
-    known = {(e["provider"], os.path.normcase(os.path.abspath(e["path"]))) for e in entries}
+    known = {(e["provider"], os.path.normcase(os.path.abspath(p))) for e in entries for p in acc.entry_paths(e)}
     added = 0
     for p in providers or PROVIDERS:
         for d in p.discover():

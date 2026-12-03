@@ -75,9 +75,10 @@ class Backoff:
         return True
 
 
-def run_refresh(entries, fetch, data, backoff, now=None, key_of=lambda e: e):
+def run_refresh(entries, fetch, data, backoff, now=None, key_of=lambda e: e, pace=None):
     """항목마다 fetch(e) 를 부르고 data[key] 에 usage/error/last_ok/next_try 를 채운다.
-    백오프 중인 항목은 부르지 않는다(값 유지, next_try 만 갱신). 호출한 항목 수를 돌려준다."""
+    백오프 중인 항목은 부르지 않는다(값 유지, next_try 만 갱신). 호출한 항목 수를 돌려준다.
+    pace: 두 번째 호출부터 그 앞에 부르는 함수(예: 잠깐 쉬기) — 계정이 많아도 요청이 한꺼번에 몰리지 않게."""
     now = now or datetime.now()
     called = 0
     for e in entries:
@@ -86,6 +87,8 @@ def run_refresh(entries, fetch, data, backoff, now=None, key_of=lambda e: e):
         if backoff.blocked(k, now):
             d["next_try"] = backoff.next_try(k)
             continue
+        if called and pace:
+            pace()
         called += 1
         try:
             d["usage"], d["saved_at"] = fetch(e)

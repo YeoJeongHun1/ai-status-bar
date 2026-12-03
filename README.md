@@ -30,13 +30,18 @@ Claude work   5h ▬▬▬░░░░░ 23% ↺12:09   │   Codex work   5h �
 | **Codex** (ChatGPT Plus/Pro/Team) | `%USERPROFILE%\.codex\auth.json` (또는 `CODEX_HOME`) — macOS 는 `~/.codex/auth.json` | 5시간 · 주간 | 비공식 API |
 
 계정을 여러 개(예: 회사·개인) 두면 항목이 여러 개가 됩니다. 항목 = 서비스 × 계정.
+Orca(여러 AI 계정을 등록·전환하는 데스크톱 앱)가 계정마다 따로 두는 Claude 프로필 폴더(`%APPDATA%\orca\claude-profiles\<id>\home`, macOS `~/Library/Application Support/orca/claude-profiles/<id>/home`)도 자동으로 찾습니다. 같은 계정이 여러 폴더에 있으면(예: `~/.claude` 와 Orca 프로필) **한 항목**으로 합칩니다. Orca 의 Codex 다계정 위치는 확인되지 않아 보지 않습니다.
 
 ## 특징
 
 - **2줄 표시, 필요한 정보만** — 위 5시간, 아래 주간. 리셋 시각은 「몇 분 후」가 아니라 이 PC 현지 시각(`↺12:10`, 오늘이 아니면 `↺09/01 13:00`).
   서비스·계정·플랜·마지막 조회는 바에 **마우스를 올리면 카드 툴팁**(서비스 칩 · 창별 미니 막대 · 플랜 칩)으로 보이고, 올린 항목은 둥글게 강조됩니다 — 바 자체에는 글자를 더 얹지 않습니다.
-- **색** — 초록(<50%) · 노랑(50~79%) · 빨강(80%+). 80% / 95% 를 넘는 순간 알림 1회.
-- **표시 방식 커스텀** — 모든 항목 동시에 / 클릭으로 전환 / 자동 슬라이드(주기 설정) / 하나 고정. 항목 순서·라벨·창(5h/7d) 선택.
+- **색** — 초록(<50%) · 노랑(50~79%) · 빨강(80%+) (경계는 «바 구성» 탭에서 바꿀 수 있음). 80% / 95% 를 넘는 순간 알림 1회 — 같은 계정이 여러 항목·블록에 있어도 계정당 한 번, 오래된 값·리셋 지난 창으로는 알리지 않습니다.
+- **여러 계정 한눈에** — 계정을 몇 개든 등록해 같이 봅니다. 같은 계정의 폴더는 한 항목(조회도 한 번), 토큰이 아직 유효한 폴더로 조회합니다.
+  쓰지 않는 계정은 토큰이 만료되는데, 이 앱은 **토큰을 갱신하지 않으므로** 마지막으로 받은 값을 흐리게 + «N시간 전» 으로 보여 줍니다(리셋 시각이 지난 창은 옛 % 대신 «≈0% 리셋됨» 추정 표시). 설정 창의 «다시 로그인» 이 그 폴더로 공식 CLI 로그인을 띄웁니다.
+- **계정 추가** — 설정 창 «계정 추가…»(Claude/Codex) 가 이 앱 폴더 아래 새 계정 폴더를 만들고, 새 PowerShell 창에서 공식 CLI 로그인(`claude auth login` / `codex login`)을 띄웁니다. 로그인이 끝나면 자동으로 목록에 들어갑니다. 앱은 토큰을 다루지 않습니다.
+- **바 구성 = 블록(열) → 줄(1~3)** — 줄마다 계정과 지표(5h · 7d · 가장 짧은/긴 창 · 모델별)를 따로 고르므로, 예를 들어 «Claude 계정 2개의 주간 사용량을 한 블록에 두 줄» 처럼 서로 다른 계정·서비스를 한 블록에 섞을 수 있습니다. 줄 라벨 문구(`{account}` `{service}` `{metric}`), 요소별 표시(라벨·막대·%·리셋), 리셋 표기(시각 / 남은 시간), 막대 폭, 글자 크기, 색 경계(노랑·빨강 %)를 바꿀 수 있고, 블록·줄을 추가·삭제·순서 변경합니다. 원클릭 프리셋: 계정별 두 줄(기존 모습) · 같은 서비스 주간 비교 · 모든 계정 주간 한 블록 · 한 줄 요약 · 5시간 비교. 없는 지표는 «—». 기존 사용자는 «자동»(계정마다 블록 하나)으로 이행돼 화면이 그대로입니다.
+- **표시 방식 커스텀** — 모든 블록 동시에 / 클릭으로 전환 / 자동 슬라이드(주기 설정) / 하나 고정 — 블록 단위로 돕니다. 항목 순서·라벨·창(5h/7d) 선택.
 - **스타일** — 계정 라벨 on/off(기본 off), 막대 «자동 / 막대+숫자 / 숫자만», 라벨 색.
 - **설정 창 = 라이브 미리보기 + 프리셋** — 어떤 값을 바꿔도 위쪽 미리보기가 즉시 다시 그려지고, «기본 / 미니멀 / 클릭 전환 / 풀 정보 / 슬라이드 / 고정» 카드를 누르면 한 번에 적용됩니다. «저장» 은 적용만 하고 창은 남습니다(닫기는 따로).
 - **배경 투명** — 글자·막대만 그려지고, 나머지 영역은 클릭이 작업 표시줄로 통과합니다.
@@ -70,7 +75,7 @@ Claude work   5h ▬▬▬░░░░░ 23% ↺12:09   │   Codex work   5h �
 
 - **Windows SmartScreen** 「확인되지 않은 앱」 → 「추가 정보 → 실행」.
 - **Microsoft Defender** 가 `Trojan:Win32/Sabsik.*!ml` · `Wacatac.*!ml` 처럼 끝에 `!ml` 이 붙은 이름으로 잡는다면 머신러닝 휴리스틱의 **오탐**입니다.
-  이 판단을 유발하는 요소는 처음부터 뺐습니다 — 단일 exe(임시 폴더에 풀어 실행) 대신 **폴더 배포**, 자기 복사·자기 삭제 코드 없음, 앱 자체가 외부 프로세스를 띄우지 않음(예외는 공식 모드 — 아래 절에 정확히 적었습니다), 버전 정보 리소스 포함. 같은 Defender 엔진의 로컬 스캔에서 폴더·zip 모두 위협 0 입니다.
+  이 판단을 유발하는 요소는 처음부터 뺐습니다 — 단일 exe(임시 폴더에 풀어 실행) 대신 **폴더 배포**, 자기 복사·자기 삭제 코드 없음, 앱 자체가 외부 프로세스를 띄우지 않음(예외는 사용자가 누른 «계정 추가»·«다시 로그인» 의 공식 CLI 로그인 창과 공식 모드 — 아래 절에 정확히 적었습니다), 버전 정보 리소스 포함. 같은 Defender 엔진의 로컬 스캔에서 폴더·zip 모두 위협 0 입니다.
 - 그래도 잡히면: ① Defender 「보호 기록」에서 «허용» ② [Microsoft 에 오탐 신고](https://www.microsoft.com/wdsi/filesubmission) ③ 못 믿겠으면 「소스로 실행」 — 코드 전부가 이 저장소에 있습니다.
 - 근본 해결은 코드 서명 인증서(연 수십만 원)뿐이라, 사용자가 늘면 [GitHub Sponsors](https://github.com/sponsors/YeoJeongHun1) 로 마련할 계획입니다.
 
@@ -88,9 +93,11 @@ Claude work   5h ▬▬▬░░░░░ 23% ↺12:09   │   Codex work   5h �
 
 트레이 아이콘 또는 바 우클릭 → **설정…** (`AIStatusBar.exe --setup` 으로도 열림)
 
-- **항목 (서비스 × 계정 폴더)** — 표시 on/off · 라벨(기본값: 로그인 이메일의 `@` 앞부분) · 창(5h/7d) · 순서 ▲▼ · 삭제.
-  «다시 탐색» 은 모든 서비스의 기본 폴더와 환경변수(`CLAUDE_CONFIG_DIR`, `CODEX_HOME`)를 자동으로 찾고, «폴더 추가…» 로 서비스를 고른 뒤 아무 폴더나 직접 지정할 수 있습니다.
+- **항목 (서비스 × 계정 폴더)** — 표시 on/off · 라벨(기본값: 로그인 이메일의 `@` 앞부분, Orca 프로필은 `orca-<id 앞 6자>`) · 창(5h/7d) · 순서 ▲▼ · 삭제. 행에 «Orca» · «앱이 만든 폴더» · «+폴더 N개»(같은 계정의 다른 폴더) · «같은 계정» 태그가 붙고, 로그인이 만료된 행에는 «다시 로그인» 버튼이 나옵니다.
+  «계정 추가…» 는 위 «계정 추가» 흐름, «다시 탐색» 은 모든 서비스의 기본 폴더·환경변수(`CLAUDE_CONFIG_DIR`, `CODEX_HOME`)·Orca 프로필을 찾습니다(직접 누른 것이므로 지웠던 계정도 다시 붙입니다 — **자동 탐색은 지운 계정을 되살리지 않습니다**). «폴더 추가…» 로 서비스를 고른 뒤 아무 폴더나 직접 지정할 수 있고(이미 있는 계정이면 그 항목에 폴더를 붙임), «같은 계정 합치기» 는 이전 판에서 따로 잡혔던 같은 계정 항목을 하나로 합칩니다.
   «계정이 안 보여요?» 가 서비스별로 안 뜨는 이유를 설명합니다.
+  앱이 만든 계정 폴더를 삭제하면 «폴더도 지울까요?» 를 묻고, **저장할 때** 그 폴더만 지웁니다(앱 폴더 `accounts\` 바로 아래 실제 폴더일 때만 — 다른 폴더·링크는 절대 지우지 않음).
+- **바 구성** — 위 «바 구성» 의 프리셋 카드(지금 계정으로 그린 그림) · 자동/직접 구성 · 블록 편집기(블록 라벨 · 모델별 한도 이어 붙이기 · 줄마다 계정·지표·라벨 문구·표시 요소, ▲▼·삭제·줄 추가) · 모양(리셋 표기, 막대 폭, 글자 크기, 노랑/빨강 경계). 맨 위 미리보기에 바로 반영됩니다.
 - **데이터 원본** — 비공식 API(5분마다) 또는 공식 모드(아래 절). 공식 모드에서 공식 데이터가 없는 항목(Codex)은 숨길 수 있습니다.
 - **표시 방식** — 모든 항목 동시에 / 클릭으로 전환 / 자동 슬라이드(5~3600초) / 하나 고정(항목 선택). 자동 슬라이드는 **마우스가 바 위에 있는 동안 멈추고**, 벗어나면 주기를 처음부터 다시 셉니다.
   - **캐러셀** — «클릭으로 전환»·«자동 슬라이드»에서는 항목 영역 전체가 클릭 대상(누르면 다음). 바 왼쪽 끝에 페이지 점 `● ○ ○`(현재 항목 밝게, 점을 누르면 그 항목으로, 올리면 «2/3 · Codex work»). 점 대신 «왼쪽 ⇄ 버튼» 또는 «없음»으로 바꿀 수 있습니다. 점 간격이 고정이라 항목 폭이 바뀌어도 위치가 안 흔들립니다.
@@ -115,7 +122,7 @@ pip install pillow pystray pywin32
 pythonw ai_status_bar.py
 ```
 
-테스트: `pip install pytest` 후 `python -m pytest tests` (리다이렉트 차단·디바운스/백오프·i18n 키 일치·설정 마이그레이션·상태줄 스크립트 필드 선별을 검사합니다).
+테스트: `pip install pytest` 후 `python -m pytest tests` (리다이렉트 차단·디바운스/백오프·i18n 키 일치·설정 마이그레이션·상태줄 스크립트 필드 선별, 그리고 `test_accounts.py`(Orca 탐색·같은 계정 합치기·지운 계정 안 살림·조회 폴더 고르기·앱 폴더 지우기 가드·로그인 명령에 경로를 끼우지 않음·캐시에 토큰/이메일 없음)·`test_bar_model.py`(바 구성·프리셋·«—»·리셋 지난 값 추정·DPI 100~200% 에서 3줄이 작업 표시줄 높이 안에 들어감)·`test_settings_multi.py`(새 설정 키 이행·macOS 판 저장 때 보존)를 검사합니다).
 exe 다시 만들기: `build.cmd` (PyInstaller, 폴더 빌드 + zip + `.sha256`).
 
 ## macOS 메뉴 막대 판
@@ -208,7 +215,7 @@ Windows 절의 네트워크 규칙·Claude Code·Codex 요청·응답은 **그�
 
 키체인의 비밀 값을 처음 읽을 때 macOS 가 **«허용 / 항상 허용»** 을 물을 수 있습니다. 그동안 카드와 설정 창에 «키체인 접근 허용 필요» 가 보이고 앱은 죽지 않습니다 — «항상 허용» 을 누르면 다음 조회부터 됩니다. 계정 존재 확인(«다시 탐색»)은 항목의 메타데이터만 보므로 다이얼로그가 뜨지 않습니다. 키체인 항목은 사용자당 하나라 **기본 폴더(`~/.claude` 또는 `CLAUDE_CONFIG_DIR`)에만** 대응합니다 — 계정 여러 개는 폴더별 `.credentials.json` 이 있을 때만. 토큰은 요청 헤더에만 쓰고 갱신·저장·로그하지 않습니다.
 
-**저장하는 것** — 설정 `~/Library/Application Support/AIStatusBar/settings.json`(Windows 와 같은 스키마 + `max_width_pt`; 파일을 옮겨도 읽힘) · 오류 로그 `~/Library/Logs/AIStatusBar/error.log`(같은 마스킹 — 화면의 오류 문구도 같은 마스킹을 거칩니다; `launchd.log` 는 stdout/stderr) · 공식 모드 파일 `~/Library/Application Support/AIStatusBar/official/<key>.json` · 자동 시작 plist(현재 셸에 `CLAUDE_CONFIG_DIR`/`CODEX_HOME` 이 있으면 `EnvironmentVariables` 로 함께 기록) · 잠금 파일 `app.lock` · rumps 가 만드는 빈 폴더 `~/Library/Application Support/AI Status Bar/`. 키체인의 비밀 값(`security -w`)은 **폴링 스레드에서만** 읽고 메뉴·설정 창은 그 결과의 캐시만 봅니다 — 거부되면 다른 오류처럼 지수 백오프해 «허용» 다이얼로그를 5분마다 다시 띄우지 않습니다.
+**저장하는 것** — 설정 `~/Library/Application Support/AIStatusBar/settings.json`(Windows 와 같은 스키마 + `max_width_pt`; 파일을 옮겨도 읽힘. Windows 판의 바 구성·같은 계정 폴더·탐색 목록 키는 macOS 화면에서 쓰지 않지만 저장할 때 **그대로 보존**합니다 — 여러 계정 한눈에·계정 추가·바 구성 UI 는 아직 Windows 전용) · 오류 로그 `~/Library/Logs/AIStatusBar/error.log`(같은 마스킹 — 화면의 오류 문구도 같은 마스킹을 거칩니다; `launchd.log` 는 stdout/stderr) · 공식 모드 파일 `~/Library/Application Support/AIStatusBar/official/<key>.json` · 자동 시작 plist(현재 셸에 `CLAUDE_CONFIG_DIR`/`CODEX_HOME` 이 있으면 `EnvironmentVariables` 로 함께 기록) · 잠금 파일 `app.lock` · rumps 가 만드는 빈 폴더 `~/Library/Application Support/AI Status Bar/`. 키체인의 비밀 값(`security -w`)은 **폴링 스레드에서만** 읽고 메뉴·설정 창은 그 결과의 캐시만 봅니다 — 거부되면 다른 오류처럼 지수 백오프해 «허용» 다이얼로그를 5분마다 다시 띄우지 않습니다.
 
 **띄우는 외부 프로세스** — `/usr/bin/security`(키체인 읽기), `/bin/launchctl`(자동 시작 켜고 끌 때), `/usr/bin/open`(로그 폴더·링크), 알림 폴백 때 `/usr/bin/osascript`. 공식 모드를 연결하면 *Claude Code 가* 상태줄을 그릴 때마다 `/bin/zsh "<앱>/statusline_export.sh"` 를 실행합니다(아래).
 
@@ -227,6 +234,7 @@ Windows 의 `statusline_export.ps1` 과 같은 규약의 `statusline_export.sh`(
 - 요청 전에 URL 호스트가 허용 목록(`api.anthropic.com`, `chatgpt.com`)에 있는지 확인합니다. 목록 밖이면 요청 자체를 보내지 않습니다.
 - GET 만, 본문 없음, 타임아웃 15초. 429 는 `Retry-After` 를 읽어 그만큼 쉬고, 5xx·네트워크 오류는 60초 → 120 → 240 … 최대 30분으로 계정별 지수 백오프합니다(성공하면 리셋). 툴팁·설정 창에 «다음 조회 hh:mm» 이 보입니다.
 - 조회는 한 번에 하나만 돕니다(인플라이트 락). 수동 새로고침은 10초 디바운스.
+- 계정이 늘어도 요청이 몰리지 않게: 같은 계정을 가리키는 항목·폴더가 여럿이어도 **요청은 계정당 한 번**, 계정과 계정 사이엔 0.5초 쉽니다. Claude 는 토큰이 만료된 폴더면 요청을 보내지 않고 «만료» 로 끝냅니다.
 
 ### Claude Code (`providers/claude_code.py`)
 
@@ -236,6 +244,8 @@ Windows 의 `statusline_export.ps1` 과 같은 규약의 `statusline_export.sh`(
 |---|---|---|
 | `<설정 폴더>\.credentials.json` | `claudeAiOauth.accessToken`, `expiresAt`, `subscriptionType`, `rateLimitTier` | 토큰은 요청 헤더에만. 나머지는 설정 창 «연결 상태» |
 | `<설정 폴더>\.claude.json` (기본 폴더는 `%USERPROFILE%\.claude.json`) | `oauthAccount.emailAddress` | 라벨(`@` 앞부분)만 |
+| 같은 두 파일 | `oauthAccount.accountUuid`·`organizationUuid` (없으면 `.credentials.json` 의 `claudeAiOauth.accountUuid`·`organizationUuid`) | 같은 계정 판별(같은 사람이라도 조직이 다르면 다른 계정). 설정에는 SHA-1 16자 해시만 남깁니다 |
+| `%APPDATA%\orca\claude-profiles\` (macOS `~/Library/Application Support/orca/claude-profiles/`) | 폴더 목록만 — 각 `<id>\home` 에 `.credentials.json` 이 있으면 계정 폴더로 씀 | Orca 계정 탐색. Orca 의 `profile.json`·활성 계정은 읽지도 바꾸지도 않습니다 |
 
 **보내는 것** (비공식 API 모드, 계정마다 5분에 한 번 + «새로고침» 때)
 
@@ -256,7 +266,7 @@ User-Agent: ai-status-bar/<버전>
 
 | 파일 | 읽는 항목 | 용도 |
 |---|---|---|
-| `<설정 폴더>\auth.json` | `tokens.access_token`, `tokens.account_id`, `tokens.id_token`, `auth_mode` | 토큰·계정 ID 는 요청 헤더에만. `id_token`/`access_token` 의 JWT claim(`email`, `chatgpt_plan_type`, `exp`)을 **로컬에서 디코드**해 라벨·플랜·만료 표시(서명 검증 없음, 표시용) |
+| `<설정 폴더>\auth.json` | `tokens.access_token`, `tokens.account_id`, `tokens.id_token`, `auth_mode` | 토큰·계정 ID 는 요청 헤더에만. `id_token`/`access_token` 의 JWT claim(`email`, `chatgpt_plan_type`, `exp`, `chatgpt_user_id`)을 **로컬에서 디코드**해 라벨·플랜·만료 표시와 같은 계정 판별(`account_id`+`chatgpt_user_id` 의 해시 — 팀 워크스페이스는 `account_id` 를 여럿이 공유)에 씁니다(서명 검증 없음) |
 
 **보내는 것** (계정마다 5분에 한 번 + «새로고침» 때)
 
@@ -275,15 +285,18 @@ User-Agent: ai-status-bar/<버전>
 
 | 무엇 | 어디 | 내용 |
 |---|---|---|
-| 설정 | `%LOCALAPPDATA%\AIStatusBar\settings.json` | 표시 설정, 계정 **폴더 경로**와 라벨. 토큰·사용량 값 없음 |
+| 설정 | `%LOCALAPPDATA%\AIStatusBar\settings.json` | 표시 설정·바 구성, 계정 **폴더 경로**(같은 계정의 다른 폴더 포함)와 라벨, 같은 계정 판별용 **해시**(16자), 탐색한 적 있는 폴더 목록(지운 계정을 되살리지 않으려고). 토큰·이메일·사용량 값 없음 |
+| 사용량 캐시 | `%LOCALAPPDATA%\AIStatusBar\cache\usage.json` | 계정마다 **마지막으로 성공한** 사용량 — 창 키·%·리셋 시각·모델명·조회 시각만. 키는 항목 키의 SHA-1 이라 경로도 없음. 토큰·이메일 없음. 지금 목록에 있는 계정만 남깁니다. 만료된 계정을 흐리게 보여 주는 데 씁니다 |
+| 앱이 만든 계정 폴더 | `%LOCALAPPDATA%\AIStatusBar\accounts\<claude|codex>-<날짜-시각>\` | «계정 추가…» 를 쓴 경우만. 안의 로그인 파일은 **공식 CLI 가** 씁니다(앱은 쓰지 않음) |
 | 오류 로그 | `%LOCALAPPDATA%\AIStatusBar\logs\error.log` (256KB × 3 회전) | 잡히지 않은 예외와 코드가 명시적으로 남긴 경고만. 토큰처럼 보이는 문자열과 경로의 사용자 이름은 가리고 씁니다. 요청·응답·사용량 값은 남기지 않습니다 |
 | 공식 모드 파일 | `%LOCALAPPDATA%\AIStatusBar\official\<key>.json` | **공식 모드를 켜고 상태줄 연결을 설치한 계정만.** `rate_limits`(5h/7d 사용률·리셋)·모델명·저장 시각. 즉 **사용량 값이 디스크에 남습니다** — 연결을 해제하면 지웁니다 |
 | 자동 시작 | 시작프로그램 폴더의 `AI Status Bar.lnk` | 켠 경우만 |
 
-- 앱 자체는 외부 프로세스를 띄우지 않습니다(자동 시작 바로가기도 프로세스 안 COM 으로 만듭니다).
-  **예외는 공식 모드**: 연결을 설치하면 *Claude Code 가* 상태줄을 그릴 때마다 `powershell -NoProfile -ExecutionPolicy Bypass -File …\statusline_export.ps1` 을 실행합니다(이 앱이 띄우는 게 아니라 Claude Code 의 `statusLine` 설정이 띄웁니다). 그 스크립트는 원래 쓰던 상태줄 명령이 있었을 때만 `cmd.exe` 로 그 명령을 실행해 출력을 넘깁니다. `-ExecutionPolicy Bypass` 인 이유: 서명 없는 로컬 스크립트라 `RemoteSigned` 정책에서는 zip 에서 풀린 파일에 붙는 «인터넷에서 받은 파일» 표시 때문에 막힐 수 있어서입니다.
+- 앱 자체는 평소에 외부 프로세스를 띄우지 않습니다(자동 시작 바로가기도 프로세스 안 COM 으로 만듭니다).
+  **예외 1 — «계정 추가…»·«다시 로그인» 을 누르고 확인했을 때만**: 새 콘솔 창에 `powershell.exe -NoLogo -NoProfile -NoExit -Command "<고정 문자열>"` 을 띄우고, 그 안에서 공식 CLI 의 로그인 하위 명령(`claude auth login` / `codex login`)을 실행합니다. 계정 폴더(`CLAUDE_CONFIG_DIR` / `CODEX_HOME`)·CLI 경로·안내 문구는 **환경변수로만** 넘기고 명령 문자열에 끼워 넣지 않으므로 폴더 이름의 공백·따옴표·`&`·`%` 가 명령으로 해석되지 않습니다(`shell=False`). 앱은 로그인 파일이 생겼는지(수정 시각)만 보고, 토큰을 읽어 옮기거나 갱신하지 않습니다. 창은 사용자가 닫습니다. CLI 가 없으면 아무것도 띄우지 않고 직접 실행할 명령만 보여 줍니다.
+  **예외 2 — 공식 모드**: 연결을 설치하면 *Claude Code 가* 상태줄을 그릴 때마다 `powershell -NoProfile -ExecutionPolicy Bypass -File …\statusline_export.ps1` 을 실행합니다(이 앱이 띄우는 게 아니라 Claude Code 의 `statusLine` 설정이 띄웁니다). 그 스크립트는 원래 쓰던 상태줄 명령이 있었을 때만 `cmd.exe` 로 그 명령을 실행해 출력을 넘깁니다. `-ExecutionPolicy Bypass` 인 이유: 서명 없는 로컬 스크립트라 `RemoteSigned` 정책에서는 zip 에서 풀린 파일에 붙는 «인터넷에서 받은 파일» 표시 때문에 막힐 수 있어서입니다.
 - 레지스트리를 건드리지 않습니다. 통계·오류 보고·업데이트 확인 등 **다른 요청은 없습니다.**
-- 토큰을 **갱신하지 않고, 어디에도 저장하지 않습니다.** 만료되면 «⚠» 를 표시하고, 해당 CLI 를 한 번 실행하면 CLI 가 갱신한 파일을 다음 폴링에 다시 읽습니다.
+- 토큰을 **갱신하지 않고(refresh 토큰은 쓰지도 보내지도 않음), 어디에도 저장하지 않습니다.** 만료되면 마지막 값을 흐리게 + «N시간 전» · ⚠ 로 보여 주고, 해당 CLI 를 한 번 실행(또는 «다시 로그인»)하면 CLI 가 갱신한 파일을 다음 폴링에 다시 읽습니다.
 - 방화벽·프록시 로그에서 `api.anthropic.com`·`chatgpt.com` 외 목적지가 보이면 버그이니 이슈로 알려 주세요.
 
 ## 공식 모드 — 비공식 API 를 쓰지 않는 선택지 (Claude Code)
@@ -331,7 +344,9 @@ User-Agent: ai-status-bar/<버전>
 $env:CLAUDE_CONFIG_DIR = "$HOME\.claude-b"; claude        # Claude Code 두 번째 계정
 $env:CODEX_HOME = "$HOME\.codex-b"; codex login            # Codex 두 번째 계정
 ```
-그다음 설정 창에서 «다시 탐색». macOS 는 Claude 토큰을 키체인에 저장해 파일이 없습니다 — macOS 판은 키체인에서 읽습니다([아래](#macos-메뉴-막대-판)). 키체인 항목은 사용자당 하나라 macOS 에서 Claude 계정 여러 개는 `CLAUDE_CONFIG_DIR` 폴더에 `.credentials.json` 이 있는 경우(Linux 식 설정)만 됩니다.
+그다음 설정 창에서 «다시 탐색». 더 쉬운 길은 설정 창 «계정 추가…» — 앱이 폴더를 만들고 위 명령을 대신 띄워 줍니다.
+**Orca** 를 쓰면 Orca 가 계정마다 만든 Claude 프로필 폴더를 자동으로 찾습니다(업그레이드 뒤 첫 실행부터). 같은 계정이 `~/.claude` 에도 있으면 한 항목에 «+폴더» 로 붙습니다. Orca 에서 오래 안 쓴 계정은 토큰이 만료돼 흐린 마지막 값으로 보이니, Orca 에서(또는 «다시 로그인» 으로) 다시 로그인하세요. 목록에서 지운 Orca 계정은 자동으로 다시 붙지 않습니다 — 되돌리려면 «다시 탐색».
+macOS 는 Claude 토큰을 키체인에 저장해 파일이 없습니다 — macOS 판은 키체인에서 읽습니다([아래](#macos-메뉴-막대-판)). 키체인 항목은 사용자당 하나라 macOS 에서 Claude 계정 여러 개는 `CLAUDE_CONFIG_DIR` 폴더에 `.credentials.json` 이 있는 경우(Linux 식 설정)만 됩니다.
 
 ## 알아둘 점
 
@@ -376,12 +391,16 @@ On macOS the same numbers live in the **menu bar** → [macOS menu bar version](
 | **Codex** (ChatGPT Plus/Pro/Team) | `%USERPROFILE%\.codex\auth.json` (or `CODEX_HOME`) — `~/.codex/auth.json` on macOS | 5-hour · weekly | unofficial API |
 
 Entry = service × account; several accounts per service are supported.
+Claude profile folders that Orca (a desktop app that registers and switches several AI accounts) keeps per account (`%APPDATA%\orca\claude-profiles\<id>\home`, macOS `~/Library/Application Support/orca/claude-profiles/<id>/home`) are discovered automatically. Several folders of the same account (e.g. `~/.claude` and an Orca profile) become **one entry**. Orca's multi-account location for Codex is unverified, so it is not scanned.
 
 ## Features
 
 - Two lines per entry (5h / weekly) with bars, percentages and the **local reset time**.
 - **Only what matters on the bar**: service, account, plan and last fetch appear in a **hover card** (service chip, mini bars per window, plan chip) with the hovered entry highlighted — not on the bar itself.
-- **Display modes**: all entries at once / switch on click / auto slide (interval; pauses while the mouse is over the bar and restarts the full interval on leave) / pin one. Per-entry order, label, and which windows to show.
+- **All your accounts at a glance**: register as many accounts as you like. Folders of the same account are one entry (one fetch), fetched from the folder whose token is still valid. Unused accounts' tokens expire and this app **never refreshes tokens**, so it shows the last value dimmed with «N h ago» (a window whose reset time has passed shows «≈0% reset» as an estimate instead of the old %). «Log in again» in Settings starts the official CLI login for that folder.
+- **Add account**: «Add account…» (Claude/Codex) in Settings creates a new account folder under the app's folder and opens a new PowerShell window running the official CLI login (`claude auth login` / `codex login`); the account is listed automatically when the login finishes. The app never handles tokens.
+- **Bar layout = blocks (columns) → lines (1–3)**: every line picks its own account and metric (5h · 7d · shortest/longest window · per model), so e.g. «weekly usage of two Claude accounts as two lines in one block» — accounts and services can share a block. Line label text (`{account}` `{service}` `{metric}`), per-element visibility (label · bar · % · reset), reset format (clock time / time left), bar width, text size and color thresholds are adjustable; add, delete and reorder blocks and lines. One-click presets: two lines per account (classic) · weekly, same service · all accounts weekly · one-line summary · 5-hour compare. A missing metric shows «—». Existing users are migrated to «automatic» (one block per account), so the bar looks exactly the same.
+- **Display modes**: all blocks at once / switch on click / auto slide (interval; pauses while the mouse is over the bar and restarts the full interval on leave) / pin one — per block. Per-entry order, label, and which windows to show.
 - **Carousel**: in «switch on click» / «auto slide» the whole entry is the click target (click = next). Page dots `● ○ ○` sit at the left edge (current one bright; click a dot to jump, hover for «2/3 · Codex work»); switchable to a left ⇄ button or none.
 - **Position**: «fixed left» (default) stays in the first gap after the widgets / Start button and never jumps to another gap; «auto» picks the left-most gap that fits. **When it doesn't fit**: bars → numbers, then the chosen policy — auto slide one entry at a time (default) / numbers only with the right clipped (…) / collapse to ›. Temporary (settings untouched); reverts silently once there is at least 40px of slack again; one tray notification when it kicks in, at most once per 10 minutes.
 - **No overlap with the weather widget**: its edge is read via UI Automation (in-process COM, no external process; falls back to pixels if the result cannot be verified) with a 28px gap; the bar re-measures every 20s and checks every 2s whether something slid under its edges.
@@ -400,7 +419,7 @@ Entry = service × account; several accounts per service are supported.
 
 **Remove — order matters**: ① if you used official mode, click «Remove status line link» in Settings (or run `AIStatusBar.exe --unlink-statusline`) — otherwise Claude Code keeps trying to run a script that no longer exists every time it draws its status line; ② turn off run-at-login (or `--no-autostart`); ③ delete the folder. What remains is `%LOCALAPPDATA%\AIStatusBar\` (settings, error log, official-mode files), which you may delete too.
 
-**Antivirus**: unsigned personal open-source binary. SmartScreen: "More info → Run anyway". If Defender names it `...!ml` (Sabsik/Wacatac), that is an ML false positive on a Python executable; it ships as a plain folder (no one-file unpacker), with no self-copy/self-delete code, the app itself spawns no external processes (the one exception, official mode, is documented below), and carries version info — which clears the local Defender scan. Allow it in Protection history, [report the false positive](https://www.microsoft.com/wdsi/filesubmission), or run from source.
+**Antivirus**: unsigned personal open-source binary. SmartScreen: "More info → Run anyway". If Defender names it `...!ml` (Sabsik/Wacatac), that is an ML false positive on a Python executable; it ships as a plain folder (no one-file unpacker), with no self-copy/self-delete code, the app itself spawns no external processes (the exceptions — the official CLI login window you start with «Add account» / «Log in again», and official mode — are documented below), and carries version info — which clears the local Defender scan. Allow it in Protection history, [report the false positive](https://www.microsoft.com/wdsi/filesubmission), or run from source.
 
 ## Usage
 
@@ -416,7 +435,8 @@ Entry = service × account; several accounts per service are supported.
 
 Tray icon or right-click the bar → **Settings…** (also `AIStatusBar.exe --setup`).
 
-- **Entries (service × account folder)** — on/off · label (default: the part of the login e-mail before `@`) · windows (5h/7d) · order ▲▼ · delete. «Rescan» finds every service's default folder and env var (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`); «Add folder…» lets you pick a service and any folder. «Why is my account missing?» explains per service.
+- **Entries (service × account folder)** — on/off · label (default: the part of the login e-mail before `@`; Orca profiles `orca-<first 6 of id>`) · windows (5h/7d) · order ▲▼ · delete. Rows carry «Orca» · «app folder» · «+N folder(s)» (other folders of the same account) · «same account» tags; rows whose login expired get a «Log in again» button. «Add account…» runs the flow above; «Rescan» finds every service's default folder, env var (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`) and Orca profiles (you clicked it, so previously removed accounts come back — **automatic discovery never revives removed accounts**); «Add folder…» lets you pick a service and any folder (attached to the existing entry if it is the same account); «Merge same account» merges entries that an older version listed separately. «Why is my account missing?» explains per service. Removing an account folder that the app created asks whether to delete the folder too, and deletes it **on Save** — only a real folder directly under the app's `accounts\` folder, never anything else or a link.
+- **Bar layout** — preset cards (drawn with your accounts) · automatic / custom · block editor (block label, append per-model caps, per line: account · metric · label text · visible elements; ▲▼, delete, add line) · look (reset format, bar width, text size, yellow/red thresholds). The preview on top updates instantly.
 - **Data source** — unofficial API (every 5 min) or official mode (below). In official mode, entries without official data (Codex) can be hidden.
 - **Display** — all / click / slide (5–3600 s) / pinned; carousel dots or left ⇄ or none; placement fixed-left / auto; overflow policy slide / numbers / collapse.
 - **Display · style tab** — preset cards with previews, label on/off, bars auto / bars+numbers / numbers only, label color, per-model caps.
@@ -438,7 +458,7 @@ pip install pillow pystray pywin32
 pythonw ai_status_bar.py
 ```
 
-Tests: `pip install pytest` then `python -m pytest tests` (redirect blocking, debounce/backoff, i18n key parity, settings migration, status-line script field filtering). Rebuild the exe with `build.cmd` (PyInstaller, one-folder build + zip + `.sha256`).
+Tests: `pip install pytest` then `python -m pytest tests` (redirect blocking, debounce/backoff, i18n key parity, settings migration, status-line script field filtering, plus `test_accounts.py` — Orca discovery, same-account merge, removed accounts stay removed, folder pick, app-folder delete guard, login command never contains the path, no token/e-mail in the cache — `test_bar_model.py` — layout, presets, «—», estimate after reset, three lines fit the taskbar at 100–200% DPI — and `test_settings_multi.py` — migration of the new keys, preserved by the macOS version). Rebuild the exe with `build.cmd` (PyInstaller, one-folder build + zip + `.sha256`).
 
 ## macOS menu bar version
 
@@ -530,7 +550,7 @@ The network rules and the Claude Code / Codex requests and responses in the Wind
 
 The first time the secret is read macOS may ask **«Allow / Always Allow»**. Meanwhile the cards and the settings window show «Keychain access needed» and the app keeps running; click «Always Allow» and the next check succeeds. Discovery («Rescan») only looks at the item's metadata, so it never triggers the dialog. One Keychain item per user → mapped **only to the default folder** (`~/.claude` or `CLAUDE_CONFIG_DIR`); several accounts only with per-folder `.credentials.json` files. As on Windows the token goes into the request header only — never refreshed, stored or logged.
 
-**What is stored** — settings `~/Library/Application Support/AIStatusBar/settings.json` (Windows schema + `max_width_pt`; portable) · error log `~/Library/Logs/AIStatusBar/error.log` (same masking — on-screen error text goes through the same mask; `launchd.log` is stdout/stderr) · official-mode file `~/Library/Application Support/AIStatusBar/official/<key>.json` · the autostart plist (with `EnvironmentVariables` if `CLAUDE_CONFIG_DIR`/`CODEX_HOME` are set in the shell that enables it) · the lock file `app.lock` · an empty folder `~/Library/Application Support/AI Status Bar/` created by rumps. The Keychain secret (`security -w`) is read **only on the polling thread**; the menu and the settings window use a cached result — a denial backs off exponentially like any other error, so the «Allow» dialog is not re-raised every 5 minutes.
+**What is stored** — settings `~/Library/Application Support/AIStatusBar/settings.json` (Windows schema + `max_width_pt`; portable — the Windows version's bar-layout, same-account folder and discovery keys are not used by the macOS UI yet but are **preserved** when it saves; multi-account view, «Add account» and bar layout are Windows-only for now) · error log `~/Library/Logs/AIStatusBar/error.log` (same masking — on-screen error text goes through the same mask; `launchd.log` is stdout/stderr) · official-mode file `~/Library/Application Support/AIStatusBar/official/<key>.json` · the autostart plist (with `EnvironmentVariables` if `CLAUDE_CONFIG_DIR`/`CODEX_HOME` are set in the shell that enables it) · the lock file `app.lock` · an empty folder `~/Library/Application Support/AI Status Bar/` created by rumps. The Keychain secret (`security -w`) is read **only on the polling thread**; the menu and the settings window use a cached result — a denial backs off exponentially like any other error, so the «Allow» dialog is not re-raised every 5 minutes.
 
 **External processes it launches** — `/usr/bin/security` (Keychain read), `/bin/launchctl` (toggling autostart), `/usr/bin/open` (log folder, links), `/usr/bin/osascript` only as a notification fallback. With the official-mode link installed, *Claude Code* runs `/bin/zsh "<app>/statusline_export.sh"` every time it draws its status line (below).
 
@@ -548,26 +568,29 @@ Everything the program reads from disk, sends, receives and stores. The only net
 - Before every request the URL host must be on the allow-list (`api.anthropic.com`, `chatgpt.com`); otherwise the request is not sent at all.
 - GET only, no body, 15 s timeout. 429 honours `Retry-After`; 5xx and network errors back off per account 60 s → 120 → 240 … up to 30 min (reset on success). The tooltip and settings show «next check hh:mm».
 - Only one fetch runs at a time (in-flight lock); manual refresh is debounced to 10 s.
+- No storms as accounts grow: several entries/folders of the same account cause **one request per account**, with a 0.5 s pause between accounts. For Claude, an expired token is not sent at all (the fetch ends as «expired»).
 
 ### Claude Code (`providers/claude_code.py`)
 
-Reads `.credentials.json` (`accessToken`, `expiresAt`, `subscriptionType`, `rateLimitTier`) and `.claude.json` (`oauthAccount.emailAddress` for the label). Sends, per account every 5 minutes: `GET https://api.anthropic.com/api/oauth/usage` with `Authorization: Bearer <accessToken>`, `anthropic-beta: oauth-2025-04-20`, `User-Agent: ai-status-bar/<version>`. Uses `five_hour.*`, `seven_day.*`, `limits[kind=weekly_scoped]`; everything else is discarded. Unofficial, undocumented endpoint (there is no official usage API for individual subscribers).
+Reads `.credentials.json` (`accessToken`, `expiresAt`, `subscriptionType`, `rateLimitTier`) and `.claude.json` (`oauthAccount.emailAddress` for the label; `oauthAccount.accountUuid` + `organizationUuid` — or the same two fields in `.credentials.json` — to recognise the same account, stored only as a 16-char SHA-1 hash; same person in another organization = another account). Lists `%APPDATA%\orca\claude-profiles\` (macOS `~/Library/Application Support/orca/claude-profiles/`) to find Orca's per-account folders; Orca's `profile.json` and active account are neither read nor changed. Sends, per account every 5 minutes: `GET https://api.anthropic.com/api/oauth/usage` with `Authorization: Bearer <accessToken>`, `anthropic-beta: oauth-2025-04-20`, `User-Agent: ai-status-bar/<version>`. Uses `five_hour.*`, `seven_day.*`, `limits[kind=weekly_scoped]`; everything else is discarded. Unofficial, undocumented endpoint (there is no official usage API for individual subscribers).
 
 ### Codex (`providers/codex.py`)
 
-Reads `auth.json` (`tokens.access_token`, `tokens.account_id`, `tokens.id_token`, `auth_mode`); label/plan/expiry come from decoding the local JWT claims (no signature check, display only). Sends, per account every 5 minutes: `GET https://chatgpt.com/backend-api/wham/usage` with `Authorization: Bearer <access_token>`, `ChatGPT-Account-Id: <account_id>`, `User-Agent: ai-status-bar/<version>`. Uses `rate_limit.primary_window.*` (5h) and `rate_limit.secondary_window.*` (weekly) only; the response's `email`, `user_id` etc. are not read. Unofficial endpoint; API-key mode has no usage windows and is not supported.
+Reads `auth.json` (`tokens.access_token`, `tokens.account_id`, `tokens.id_token`, `auth_mode`); label/plan/expiry and the same-account check (hash of `account_id` + the `chatgpt_user_id` claim — team workspaces share `account_id`) come from decoding the local JWT claims (no signature check). Sends, per account every 5 minutes: `GET https://chatgpt.com/backend-api/wham/usage` with `Authorization: Bearer <access_token>`, `ChatGPT-Account-Id: <account_id>`, `User-Agent: ai-status-bar/<version>`. Uses `rate_limit.primary_window.*` (5h) and `rate_limit.secondary_window.*` (weekly) only; the response's `email`, `user_id` etc. are not read. Unofficial endpoint; API-key mode has no usage windows and is not supported.
 
 ### What is stored · what is launched
 
 | What | Where | Content |
 |---|---|---|
-| Settings | `%LOCALAPPDATA%\AIStatusBar\settings.json` | display settings, account **folder paths** and labels. No tokens, no usage values |
+| Settings | `%LOCALAPPDATA%\AIStatusBar\settings.json` | display settings and bar layout, account **folder paths** (incl. other folders of the same account) and labels, a 16-char **hash** per account for the same-account check, and the list of folders discovery has seen (so removed accounts are not revived). No tokens, no e-mail, no usage values |
+| Usage cache | `%LOCALAPPDATA%\AIStatusBar\cache\usage.json` | per account, the **last successful** usage only — window keys, %, reset times, model names, fetch time. Keyed by a SHA-1 of the entry key (no paths), no tokens, no e-mail; only accounts currently listed. Used to show expired accounts dimmed |
+| App-created account folders | `%LOCALAPPDATA%\AIStatusBar\accounts\<claude|codex>-<date-time>\` | only if you used «Add account…». The login file inside is written **by the official CLI**, not by this app |
 | Error log | `%LOCALAPPDATA%\AIStatusBar\logs\error.log` (256 KB × 3) | uncaught exceptions and explicit warnings only; token-like strings and the user name in paths are masked. No requests, responses or usage values |
 | Official-mode file | `%LOCALAPPDATA%\AIStatusBar\official\<key>.json` | **only for accounts with official mode + status-line link installed**: `rate_limits` (5h/7d percentages, resets), model name, timestamp — i.e. **usage values do land on disk** in that mode; removed when you unlink |
 | Run at login | `AI Status Bar.lnk` in the Startup folder | only if enabled |
 
-- The app itself launches no external process (even the shortcut is created via in-process COM). **The exception is official mode**: once linked, *Claude Code* runs `powershell -NoProfile -ExecutionPolicy Bypass -File …\statusline_export.ps1` every time it draws its status line (launched by Claude Code's `statusLine` setting, not by this app); that script runs your previous status-line command through `cmd.exe` only if you had one. `-ExecutionPolicy Bypass` is needed because the unsigned local script may carry the mark-of-the-web after unzipping, which `RemoteSigned` would block.
-- No registry, no telemetry, no update checks, no other requests. Tokens are never refreshed or stored; when one expires the bar shows «⚠» until you run the CLI once.
+- The app itself normally launches no external process (even the shortcut is created via in-process COM). **Exception 1 — only after you click «Add account…» / «Log in again» and confirm**: a new console window runs `powershell.exe -NoLogo -NoProfile -NoExit -Command "<constant string>"`, which runs the official CLI's login subcommand (`claude auth login` / `codex login`). The account folder (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`), the CLI path and the message are passed **only as environment variables**, never spliced into the command string, so spaces, quotes, `&` or `%` in a folder name are never interpreted (`shell=False`). The app only watches whether the login file appeared (its modification time); it never reads, moves or refreshes the token. You close the window. Without the CLI nothing is launched; the app only shows the command to run yourself. **Exception 2 — official mode**: once linked, *Claude Code* runs `powershell -NoProfile -ExecutionPolicy Bypass -File …\statusline_export.ps1` every time it draws its status line (launched by Claude Code's `statusLine` setting, not by this app); that script runs your previous status-line command through `cmd.exe` only if you had one. `-ExecutionPolicy Bypass` is needed because the unsigned local script may carry the mark-of-the-web after unzipping, which `RemoteSigned` would block.
+- No registry, no telemetry, no update checks, no other requests. Tokens are never refreshed (the refresh token is never used or sent) or stored; when one expires the bar shows the last value dimmed with «N h ago» and ⚠ until you run the CLI once (or «Log in again»).
 - If a firewall or proxy log ever shows a destination other than `api.anthropic.com` / `chatgpt.com`, that is a bug — please open an issue.
 
 ## Official mode (Claude Code)
@@ -578,7 +601,7 @@ Instead of the unofficial API, use only the `rate_limits` that Claude Code's sta
 
 ## My account is not in the list
 
-An "account" is the login file the CLI writes — Claude Code: `.credentials.json` (missing if you never logged in on this PC, if you switch accounts with `/login` in one folder, if you use `claude setup-token` + `CLAUDE_CODE_OAUTH_TOKEN` — never written to a file, not supported — or if your folder is elsewhere via `CLAUDE_CONFIG_DIR`); Codex: `auth.json` (missing if you never ran `codex login`, if you use an API key — no usage windows, not supported — or if your folder is elsewhere via `CODEX_HOME`). Use «Add folder…» for custom folders. For several accounts at once give each its own folder: `$env:CLAUDE_CONFIG_DIR = "$HOME\.claude-b"; claude` / `$env:CODEX_HOME = "$HOME\.codex-b"; codex login`, then «Rescan». On macOS the Claude token is in the Keychain, not a file — the macOS version reads it from there ([below](#macos-menu-bar-version)); since there is one Keychain item per user, several Claude accounts on macOS work only with a per-folder `.credentials.json` (Linux-style setup).
+An "account" is the login file the CLI writes — Claude Code: `.credentials.json` (missing if you never logged in on this PC, if you switch accounts with `/login` in one folder, if you use `claude setup-token` + `CLAUDE_CODE_OAUTH_TOKEN` — never written to a file, not supported — or if your folder is elsewhere via `CLAUDE_CONFIG_DIR`); Codex: `auth.json` (missing if you never ran `codex login`, if you use an API key — no usage windows, not supported — or if your folder is elsewhere via `CODEX_HOME`). Use «Add folder…» for custom folders. For several accounts at once give each its own folder: `$env:CLAUDE_CONFIG_DIR = "$HOME\.claude-b"; claude` / `$env:CODEX_HOME = "$HOME\.codex-b"; codex login`, then «Rescan» — or simply «Add account…» in Settings, which creates the folder and starts that login for you. **Orca** users: the Claude profile folders Orca creates per account are found automatically (from the first run after upgrading); if the same account also lives in `~/.claude`, it is attached to the same entry as «+folder». Accounts you have not used in Orca for a while show their last value dimmed because the token expired — log in again in Orca (or «Log in again»). An Orca account you removed from the list is not re-added automatically — use «Rescan» to bring it back. On macOS the Claude token is in the Keychain, not a file — the macOS version reads it from there ([below](#macos-menu-bar-version)); since there is one Keychain item per user, several Claude accounts on macOS work only with a per-folder `.credentials.json` (Linux-style setup).
 
 ## Notes
 
