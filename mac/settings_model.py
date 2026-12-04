@@ -63,7 +63,8 @@ def form_from_settings(settings):
             "max_width_pt": settings.get("max_width_pt", 0), "autostart": None,
             # macOS 화면이 다루지 않는 Windows 판 키 — 그대로 들고 있다가 form_to_settings 가 되돌려 쓴다
             "_keep": {"bar": json.loads(json.dumps(settings.get("bar") or bm.DEFAULT_BAR)),
-                      "discovered": settings.get("discovered", [])}}
+                      "discovered": settings.get("discovered", []),
+                      "names": settings.get("names")}}
 
 
 def clamp_slide(v):
@@ -110,6 +111,7 @@ def form_to_settings(form, rows):
         "seen_providers": [p.id for p in PROVIDERS],
         "bar": bar,
         "discovered": discovered,
+        "names": acc.sanitize_names(keep.get("names")),     # Windows 판의 표시 이름 — 그대로 보존 (None = 이전 판 → Windows 가 이행)
     })
     return d
 

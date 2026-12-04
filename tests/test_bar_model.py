@@ -257,3 +257,16 @@ def test_line_text_replaces_only_three_tokens_once():
     assert bm.line_text(bm.new_line("k", "7d", "{account}/{service}/{metric} {account.x}"), e, "Claude", "7d") == \
         "{metric}/Claude/7d {account.x}"
     assert bm.line_text(bm.new_line("k", "7d", "{{metric}}"), A, "Claude", "7d") == "{7d}"
+
+
+def test_block_label_tokens_follow_account_name():
+    """auto → 직접 구성 변환은 계정 이름을 글자로 굳히지 않고 {account} 토큰으로 — 이름이 바뀌면 블록 라벨도 따라간다."""
+    blocks = bm.materialize_auto([A], KEY, {}, show_scoped=False, label_on=True)
+    assert blocks[0]["label"] == "{account}"
+    bar = {"layout": "custom", "blocks": blocks, "look": dict(bm.DEFAULT_LOOK)}
+    by = {KEY(A): A}
+    assert bm.block_name(blocks[0], by, lambda e: "Claude") == A["label"]
+    renamed = dict(A, label="새이름")
+    assert bm.block_name(blocks[0], {KEY(A): renamed}, lambda e: "Claude") == "새이름"
+    assert bm.fill_tokens("{service}·{account}", renamed, "Claude") == "Claude·새이름"
+    assert bm.sanitize_bar(bar)["blocks"][0]["label"] == "{account}"

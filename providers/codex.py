@@ -94,6 +94,10 @@ class Codex(Provider):
                     return email.split("@")[0]
         except Exception:
             pass
+        return self.folder_label(path)
+
+    def folder_label(self, path):
+        """계정을 모를 때의 이름 — 폴더 이름에서만."""
         name = os.path.basename(os.path.normpath(path))
         return "default" if name == ".codex" else name.lstrip(".").replace("codex-", "") or name
 

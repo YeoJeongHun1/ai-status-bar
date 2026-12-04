@@ -48,7 +48,10 @@ class Provider:
     def token_expiry(self, path):       # -> datetime | None — 로컬 파일만 본다(네트워크·갱신 없음)
         return None
 
-    def label(self, path):              # -> 표시용 이름
+    def label(self, path):              # -> 표시용 이름 = 지금 로그인된 계정의 ID (모르면 folder_label)
+        return self.folder_label(path)
+
+    def folder_label(self, path):       # -> 계정을 모를 때 폴더에서만 만든 이름
         import os
         return os.path.basename(os.path.normpath(path))
 

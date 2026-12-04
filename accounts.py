@@ -86,11 +86,12 @@ def foreign_paths(provider, e, ids=None):
     return [p for p in paths if ids.get(p) and ids[p] != e["acct"]]
 
 
-def reconcile(entries, providers, only=None):
-    """폴더의 계정이 바뀐 것을 확정한다 (사용자가 누른 «다시 탐색»·«다시 로그인» 때만).
+def reconcile(entries, providers, only=None, origins=None):
+    """폴더의 계정이 바뀐 것을 확정한다 («다시 탐색»·«다시 로그인», 그리고 조회 직전의 follow_accounts).
     only: 이 폴더(정규화 경로)들을 가진 항목만. → (adopted, detached)
       adopted  = 주 폴더가 다른 계정이 되어 그 새 계정을 따르게 된 항목들 (호출자가 라벨·값·캐시를 새로 한다)
-      detached = 떼어 낸 (provider, 폴더) — 호출자가 add_found 로 다시 붙인다."""
+      detached = 떼어 낸 (provider, 폴더) — 호출자가 add_found 로 다시 붙인다.
+    origins: dict 를 주면 {정규화 폴더: (떼기 전 항목의 계정, 그 폴더의 지금 계정)} 를 채운다."""
     by_id = {p.id: p for p in providers}
     adopted, detached = [], []
     for e in entries:
@@ -102,18 +103,145 @@ def reconcile(entries, providers, only=None):
             continue
         ids = path_accts(p, paths)
         prim = ids.get(paths[0], "")
+        before = e.get("acct") or ""
         if prim and prim != e.get("acct"):
             if e.get("acct"):
                 adopted.append(e)
             e["acct"] = prim
         keep = []
         for x in list(e.get("alt_paths") or []):
-            if ids.get(x) and ids[x] != e["acct"]:
+            if e.get("acct") and ids.get(x) and ids[x] != e["acct"]:   # 항목 계정을 모르면 떼지 않는다
                 detached.append((p, x))
+                if origins is not None:
+                    origins[norm(x)] = (before, ids[x])
             else:
                 keep.append(x)
         e["alt_paths"] = keep
     return adopted, detached
+
+
+def follow_accounts(entries, providers):
+    """조회 직전 자동으로: 폴더의 로그인 계정이 바뀐 것을 따른다 («다시 탐색» 을 누르지 않아도).
+    - 주 폴더가 다른 계정이 되면 항목이 그 계정을 따른다 (항목 키 = 주 폴더 → 바의 줄·고정 항목 참조는 그대로).
+    - 다른 계정이 된 다른 폴더는 떼어 낸다: 그 계정의 항목이 있으면 거기 붙이고, 그 폴더가 **원래 이 항목의 계정**
+      그대로면(주 폴더만 바뀐 경우) 그 계정의 새 항목으로 남긴다 — 목록에 있던 계정이 사라지지 않게.
+      그 밖(목록에 없는 다른 계정 — 사용자가 지운 계정일 수 있음)은 되살리지 않고 떼기만 한다 («다시 탐색» 이 붙인다).
+    항목 수는 폴더 수를 넘지 않는다 (전환이 잦아도 불어나지 않음). → (adopted, added, changed)"""
+    before = json.dumps([(e["provider"], e["path"], e.get("acct"), e.get("alt_paths")) for e in entries])
+    origins = {}
+    adopted, detached = reconcile(entries, providers, origins=origins)
+    added = []
+    for p, x in detached:
+        prev, cur = origins.get(norm(x), ("", ""))
+        if any(e["provider"] == p.id and e.get("acct") == cur for e in entries):
+            add_found(entries, p, x, cur)                  # 그 계정의 항목에 붙인다
+        elif cur == prev:
+            st, e = add_found(entries, p, x, cur)          # 원래 이 항목의 계정 — 새 항목으로 남긴다
+            if st == "added":
+                added.append(e)
+    after = json.dumps([(e["provider"], e["path"], e.get("acct"), e.get("alt_paths")) for e in entries])
+    return adopted, added, before != after
+
+
+# ---------- 표시 이름 (계정 ID / 직접 입력) ----------
+# 직접 입력한 이름은 폴더가 아니라 **계정**(acct = provider+identity 해시)에 묶는다 → settings["names"] = {이름 키: 이름}.
+# 폴더의 계정이 바뀌면 새 계정의 이름(없으면 그 계정의 ID), 이전 계정으로 돌아오면 이전 이름이 돌아온다.
+# 계정을 모르는 폴더(identity 없음)는 그 폴더에 묶는다 ("dir:" + 항목 키 해시 — 경로 원문은 남기지 않는다).
+
+NAMES_MAX = 64
+NAME_MAX = 40
+
+
+def name_key(e):
+    if e.get("acct"):
+        return e["acct"]
+    return "dir:" + hashlib.sha1(f"{e['provider']}|{norm(e['path'])}".encode("utf-8")).hexdigest()[:16]
+
+
+def _valid_name_key(k):
+    h = k[4:] if k.startswith("dir:") else k
+    return isinstance(k, str) and 0 < len(h) <= 32 and all(c in "0123456789abcdef" for c in h)
+
+
+def sanitize_names(raw):
+    """settings["names"] — 이 키가 없던 이전 판 설정이면 None (migrate_names 가 채운다)."""
+    if not isinstance(raw, dict):
+        return None
+    out = {}
+    for k, v in raw.items():
+        if _valid_name_key(k) and isinstance(v, str) and v.strip():
+            out[k] = v.strip()[:NAME_MAX]
+    return dict(list(out.items())[-NAMES_MAX:])
+
+
+def set_name(names, key, name):
+    """직접 입력 이름을 넣거나(맨 뒤로 — 최근 것) 비운다(계정 ID 로). 개수는 NAMES_MAX 까지 (오래된 것부터 버림)."""
+    name = (name or "").strip()[:NAME_MAX]
+    names.pop(key, None)
+    if name:
+        names[key] = name
+        while len(names) > NAMES_MAX:
+            names.pop(next(iter(names)))
+    return names
+
+
+def account_id_label(provider, e):
+    """«계정 ID» — 지금 로그인된 계정의 ID (이메일 @ 앞부분, 모르면 폴더 이름)."""
+    try:
+        return provider.label(e["path"])
+    except Exception:
+        return os.path.basename(os.path.normpath(e["path"]))
+
+
+def display_name(provider, e, names):
+    return (names or {}).get(name_key(e)) or account_id_label(provider, e)
+
+
+def apply_names(entries, providers, names):
+    """항목의 label(표시 이름 — 저장 파일에도 남는 캐시)을 계정 기준으로 다시 정한다. 바뀐 개수."""
+    by_id = {p.id: p for p in providers}
+    n = 0
+    for e in entries:
+        p = by_id.get(e["provider"])
+        if not p:
+            continue
+        name = display_name(p, e, names)
+        if e.get("label") != name:
+            e["label"] = name
+            n += 1
+    return n
+
+
+def migrate_names(entries, providers):
+    """이전 판 설정(names 키 없음) → names. 저장 label 이 그 계정의 ID 와 같으면 «계정 ID», 다르면 «직접 입력»으로
+    **저장된 acct** 에 묶는다. 폴더가 그사이 다른 계정이 됐으면 옛 이름은 옛 계정(저장 acct)에 남고 새 계정에는 붙지 않는다.
+    옛 계정의 ID 를 지금 알 수 없으면(폴더가 다른 계정) 폴더 기본 이름과 같을 때만 «계정 ID» 로 본다."""
+    by_id = {p.id: p for p in providers}
+    names = {}
+    for e in entries:
+        p = by_id.get(e["provider"])
+        label = (e.get("label") or "").strip()
+        if not p or not label:
+            continue
+        saved = e.get("acct") or ""
+        ref = None                                         # 저장 acct 로 지금도 로그인된 폴더
+        for x in entry_paths(e):
+            if not saved or acct_id(p, x) == saved:
+                ref = x
+                break
+        if ref is not None:
+            try:
+                is_id = label == p.label(ref)
+            except Exception:
+                is_id = False
+        else:
+            try:
+                is_id = label == p.folder_label(e["path"])
+            except Exception:
+                is_id = False
+        if not is_id:
+            set_name(names, saved or name_key(e), label)
+    return names
 
 
 def entry_paths(e):

@@ -113,6 +113,10 @@ class ClaudeCode(Provider):
         email = self._oauth_account(path).get("emailAddress")
         if email:
             return str(email).split("@")[0]
+        return self.folder_label(path)
+
+    def folder_label(self, path):
+        """계정을 모를 때의 이름 — 폴더에서만 (Orca 프로필은 orca-<id 앞 6자>)."""
         orca = orca_profile_id(path)
         if orca:
             return "orca-" + orca[:6]
