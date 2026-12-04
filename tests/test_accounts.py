@@ -503,3 +503,106 @@ def test_remove_managed_reports_failure(tmp_path):
         f.close()
     acc.remove_managed(d, str(cfg))
     assert not os.path.exists(d)
+
+
+# ---------- v1.4.1: 표시 이름(계정 ID / 직접 입력) · 폴더 계정 전환 자동 따라가기 ----------
+
+def test_custom_name_follows_account_a_b_a(home):
+    """한 폴더에서 계정 A → B → A 로 전환: 직접 입력 이름은 계정에 묶여 A 로 돌아오면 돌아오고, B 는 B 의 ID."""
+    d = claude_dir(home / "home" / ".claude", account="acc-A", email="alice@example.invalid")
+    entries = []
+    acc.add_found(entries, CLAUDE, d)
+    e = entries[0]
+    names = {}
+    acc.set_name(names, acc.name_key(e), "회사 계정")
+    acc.apply_names(entries, [CLAUDE], names)
+    assert e["label"] == "회사 계정"
+    claude_dir(d, account="acc-B", email="bob@example.invalid")           # 같은 폴더에서 B 로
+    adopted, added, changed = acc.follow_accounts(entries, [CLAUDE])
+    acc.apply_names(entries, [CLAUDE], names)
+    assert adopted == [e] and added == [] and changed
+    assert e["acct"] == acc.acct_id(CLAUDE, d) and e["label"] == "bob"      # A 의 이름이 B 에 붙지 않는다
+    claude_dir(d, account="acc-A", email="alice@example.invalid")         # 다시 A
+    acc.follow_accounts(entries, [CLAUDE])
+    acc.apply_names(entries, [CLAUDE], names)
+    assert e["label"] == "회사 계정" and len(entries) == 1 and len(names) == 1
+    assert acc.follow_accounts(entries, [CLAUDE]) == ([], [], False)      # 그대로면 아무것도 안 바뀜
+
+
+def test_follow_keeps_old_account_alt_as_its_own_entry_without_growth(home):
+    """주 폴더만 B 로 바뀌고 같은 계정(A)의 다른 폴더가 남으면 그 폴더는 A 의 항목으로 남는다. 전환을 반복해도 항목 수는 폴더 수까지."""
+    p = claude_dir(home / "p", account="acc-A")
+    x = claude_dir(home / "x", account="acc-A")
+    entries = []
+    acc.add_found(entries, CLAUDE, p)
+    acc.add_found(entries, CLAUDE, x)
+    assert len(entries) == 1 and entries[0]["alt_paths"] == [x]
+    key_before = entries[0]["path"]
+    for who in ("acc-B", "acc-A", "acc-B", "acc-A"):
+        claude_dir(p, account=who)
+        acc.follow_accounts(entries, [CLAUDE])
+        assert len(entries) <= 2
+    assert entries[0]["path"] == key_before                             # 바의 줄·고정 항목이 가리키는 항목 키는 그대로
+    assert {e["path"] for e in entries} == {p, x}
+
+
+def test_follow_does_not_revive_other_account_from_alt(home):
+    """다른 폴더가 목록에 없는 제3의 계정(C — 사용자가 지운 계정일 수 있음)이 되면 떼기만 하고 새 항목을 만들지 않는다."""
+    p = claude_dir(home / "p", account="acc-A")
+    x = claude_dir(home / "x", account="acc-A")
+    entries = []
+    acc.add_found(entries, CLAUDE, p)
+    acc.add_found(entries, CLAUDE, x)
+    claude_dir(x, account="acc-C")
+    adopted, added, changed = acc.follow_accounts(entries, [CLAUDE])
+    assert adopted == [] and added == [] and changed
+    assert len(entries) == 1 and entries[0]["alt_paths"] == []
+    b = claude_dir(home / "b", account="acc-D")                         # 목록에 있는 계정이면 그 항목에 붙는다
+    acc.add_found(entries, CLAUDE, b)
+    entries[0]["alt_paths"] = [x]
+    claude_dir(x, account="acc-D")
+    acc.follow_accounts(entries, [CLAUDE])
+    assert entries[1]["alt_paths"] == [x]
+
+
+def test_unknown_identity_binds_name_to_folder(home):
+    d = str(home / "home" / ".codex-x")
+    os.makedirs(d)
+    e = acc.new_entry(CODEX, d, "")
+    assert acc.name_key(e).startswith("dir:") and d not in acc.name_key(e)   # 경로 원문 없음
+    names = acc.set_name({}, acc.name_key(e), "  mine  ")
+    assert acc.display_name(CODEX, e, names) == "mine"
+    assert acc.display_name(CODEX, e, {}) == CODEX.folder_label(d)
+
+
+def test_names_sanitize_and_cap():
+    assert acc.sanitize_names(None) is None and acc.sanitize_names([]) is None
+    raw = {"0123abcd0123abcd": " x ", "dir:00ff": "y", "NOPE": "z", "abcd": "", "dir:../x": "w", "beef": 3}
+    assert acc.sanitize_names(raw) == {"0123abcd0123abcd": "x", "dir:00ff": "y"}
+    names = {}
+    for i in range(acc.NAMES_MAX + 5):
+        acc.set_name(names, f"{i:016x}", f"n{i}")
+    assert len(names) == acc.NAMES_MAX and "0000000000000000" not in names    # 오래된 것부터 버림
+    acc.set_name(names, f"{5:016x}", "")
+    assert f"{5:016x}" not in names
+
+
+def test_migrate_names_from_previous_version(home):
+    """이전 판: 저장 label 이 그 계정의 ID 면 «계정 ID», 다르면 «직접 입력»(저장 acct 에). 폴더가 다른 계정이 됐으면 옛 이름은 옛 계정에만."""
+    same = claude_dir(home / "s", account="acc-1", email="one@example.invalid")
+    custom = claude_dir(home / "c", account="acc-2", email="two@example.invalid")
+    switched = codex_dir(str(home / "home" / ".codex"), user="user-OLD")
+    entries = []
+    for d, p in ((same, CLAUDE), (custom, CLAUDE), (switched, CODEX)):
+        acc.add_found(entries, p, d)
+    entries[0]["label"] = "one"                 # = ID
+    entries[1]["label"] = "업무"                 # 직접 입력
+    entries[2]["label"] = "이상한이름"            # 직접 입력 — 그 뒤 폴더가 다른 계정으로 바뀜
+    old_codex = entries[2]["acct"]
+    codex_dir(switched, user="user-NEW")
+    names = acc.migrate_names(entries, [CLAUDE, CODEX])
+    assert names == {entries[1]["acct"]: "업무", old_codex: "이상한이름"}
+    acc.follow_accounts(entries, [CLAUDE, CODEX])
+    acc.apply_names(entries, [CLAUDE, CODEX], names)
+    assert entries[2]["acct"] != old_codex and entries[2]["label"] != "이상한이름"   # 옛 이름이 새 계정에 붙지 않는다
+    assert entries[0]["label"] == "one" and entries[1]["label"] == "업무"

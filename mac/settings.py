@@ -39,6 +39,7 @@ DEFAULT_SETTINGS = {
     # Windows 판(v1.4)이 더한 키 — macOS 화면은 아직 쓰지 않지만 저장할 때 지우지 않게 그대로 싣는다
     "bar": json.loads(json.dumps(bm.DEFAULT_BAR)),
     "discovered": [],
+    "names": {},                 # Windows 판의 표시 이름(계정 ID/직접 입력) — macOS 화면은 아직 다루지 않고 보존만
 }
 PROVIDERS = all_providers()
 
@@ -96,6 +97,7 @@ def load_settings(path=None):
     s["entries"] = entries
     s["bar"] = bm.drop_accounts(bm.sanitize_bar(raw.get("bar")), {entry_key(e) for e in entries})
     s["discovered"] = acc.sanitize_discovered(raw.get("discovered"))   # 이전 판 파일이면 None 그대로 (Windows 가 이행)
+    s["names"] = acc.sanitize_names(raw.get("names"))                  # 없으면 None 그대로 (Windows 가 이행)
     return s
 
 

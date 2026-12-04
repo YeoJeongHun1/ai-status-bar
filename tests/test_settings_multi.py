@@ -97,3 +97,28 @@ def test_mac_keeps_legacy_discovered_none(tmp_path):
     assert s["discovered"] is None
     out = MM.form_to_settings(MM.form_from_settings(s), MM.rows_from_settings(s))
     assert out["discovered"] is None and out["bar"]["layout"] == "auto"
+
+
+def test_mac_preserves_names_v141(tmp_path):
+    """v1.4.1 표시 이름(names) — macOS 판이 읽고 저장해도 그대로, 없던 파일은 None 그대로(Windows 가 이행)."""
+    p = tmp_path / "settings.json"
+    p.write_text(json.dumps({"entries": ENTRIES, "names": {"0123456789abcdef": "회사", "bad key": "x"}}), encoding="utf-8")
+    s = MS.load_settings(str(p))
+    assert s["names"] == {"0123456789abcdef": "회사"}
+    out = MM.form_to_settings(MM.form_from_settings(s), MM.rows_from_settings(s))
+    assert out["names"] == {"0123456789abcdef": "회사"}
+    p.write_text(json.dumps({"entries": ENTRIES}), encoding="utf-8")
+    s2 = MS.load_settings(str(p))
+    assert s2["names"] is None
+    assert MM.form_to_settings(MM.form_from_settings(s2), MM.rows_from_settings(s2))["names"] is None
+
+
+def test_windows_migrates_names_once(cfg, monkeypatch):
+    """이전 판 파일(names 없음) → 시작 때 한 번 이행. 이행 뒤 파일에는 names 가 생긴다."""
+    (cfg / "settings.json").write_text(json.dumps({"entries": ENTRIES}), encoding="utf-8")
+    s = B.load_settings()
+    assert s["names"] is None
+    B.prepare_accounts(s, [])                 # 제공자 없이: 이행 규칙만 (계정을 못 읽으면 폴더 기본 이름과 비교)
+    assert s["names"] == {} or isinstance(s["names"], dict)
+    B.save_settings(s)
+    assert B.load_settings()["names"] == s["names"]

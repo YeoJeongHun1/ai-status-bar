@@ -54,7 +54,7 @@ def app(tmp_path, monkeypatch):
     monkeypatch.setattr(cc, "orca_root", lambda: str(tmp_path / "orca"))
     a = B.StatusBar.__new__(B.StatusBar)
     a.root = FakeRoot()
-    a.settings = {"entries": [], "data_source": "api"}
+    a.settings = {"entries": [], "data_source": "api", "names": {}}
     a.data = {}
     a.calls = queue.Queue()
     a.backoff = polling.Backoff()
@@ -223,3 +223,45 @@ def test_card_bar_keeps_structure_but_narrows():
     assert pb["look"]["bar_w"] == bm.DEFAULT_LOOK["bar_w"]                       # 원본은 그대로
     order = B.StatusBar.interleave_by_service(ents)
     assert [e["path"] for e in order] == ["A", "C", "B"]
+
+
+# ---------- v1.4.1: 폴더 계정 전환을 조회 때 자동으로 따른다 ----------
+
+def test_refresh_follows_switched_account_and_keeps_names(app, tmp_path, monkeypatch):
+    p = B.get_provider("claude_code")
+    d = claude_dir(tmp_path / "d", "acc-A", email="alice@example.invalid")
+    e = entry(d, acc.acct_id(p, d), label="회사")
+    app.settings["entries"] = [e]
+    acc.set_name(app.settings["names"], e["acct"], "회사")
+    k = B.entry_key(e)
+    app.data[k] = {"usage": usage(80), "error": None, "last_ok": None, "saved_at": None, "next_try": None}
+    fetched = []
+    monkeypatch.setattr(cc.ClaudeCode, "fetch", lambda self, path: (fetched.append(path), usage(5))[1])
+    claude_dir(d, "acc-B", email="bob@example.invalid")             # 같은 폴더에서 B 로 전환
+    job = app.refresh_job()                                         # 조회 직전에 따라간다 (다시 탐색 안 눌러도)
+    assert e["acct"] == acc.acct_id(p, d) and e["label"] == "bob"
+    assert k not in app.data or app.data[k].get("usage") is None or app.data[k]["usage"]["windows"][0]["pct"] != 80.0
+    app._refresh(job)
+    app.calls.get_nowait()()
+    assert fetched == [d] and app.data[k]["usage"]["windows"][0]["pct"] == 5.0 and app.data[k]["error"] is None
+    assert app.saved and app.saved[-1]["entries"][0]["label"] == "bob"
+    claude_dir(d, "acc-A", email="alice@example.invalid")           # 다시 A → 직접 입력 이름이 돌아온다
+    app.refresh_job()
+    assert e["label"] == "회사"
+
+
+def test_follow_waits_while_settings_window_is_open(app, tmp_path):
+    p = B.get_provider("claude_code")
+    d = claude_dir(tmp_path / "d", "acc-A")
+    e = entry(d, acc.acct_id(p, d))
+    app.settings["entries"] = [e]
+    old = e["acct"]
+    claude_dir(d, "acc-B")
+    app.settings_win = object()                                     # 창이 열려 있다 — 목록(행)이 저장 때 덮어쓰므로 미룬다
+    app.refresh_job()
+    assert e["acct"] == old
+    info = app.entry_info(e)
+    assert info["reason"] == "err_account_changed"                  # 그동안은 다른 계정의 값을 섞지 않는다
+    app.settings_win = None
+    assert app.follow_accounts() is True and e["acct"] != old
+

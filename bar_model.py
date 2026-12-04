@@ -166,7 +166,10 @@ def block_accounts(block):
 def block_name(block, entries_by_key, short_of):
     """콤보·점 툴팁용 이름: 블록 라벨, 없으면 «서비스 계정» 들."""
     if block.get("label"):
-        return block["label"]
+        if "{" not in block["label"]:
+            return block["label"]
+        first = next((entries_by_key[k] for k in block_accounts(block) if k in entries_by_key), None)
+        return fill_tokens(block["label"], first, short_of(first) if first else "")
     names = []
     for k in block_accounts(block):
         e = entries_by_key.get(k)
@@ -360,9 +363,13 @@ def resolve_auto(e, d, ctx):
 def line_text(ln, e, short, metric_shown):
     """줄 글자: {account}·{service}·{metric} 세 토큰만 그대로 바꾼다. str.format 은 쓰지 않는다
     ({account.x}·{0}·{} 같은 입력이 예외를 내 바 그리기가 멈추지 않게). 그 밖의 중괄호는 글자 그대로 둔다."""
-    text = str(ln.get("text") or "{metric}")
+    return fill_tokens(str(ln.get("text") or "{metric}"), e, short, metric_shown)
+
+
+def fill_tokens(text, e, short, metric_shown=""):
+    """{account}·{service}·{metric} 만 한 번씩 바꾼다 (줄 글자·블록 라벨 공용). 계정 이름은 항목의 지금 표시 이름(label)."""
     out, i = [], 0
-    subs = {"{account}": str(e.get("label") or ""), "{service}": str(short or ""), "{metric}": str(metric_shown or "")}
+    subs = {"{account}": str((e or {}).get("label") or ""), "{service}": str(short or ""), "{metric}": str(metric_shown or "")}
     while i < len(text):
         for tok, val in subs.items():
             if text.startswith(tok, i):
@@ -379,6 +386,9 @@ def resolve_custom(blk, ctx):
     now, look = ctx["now"], ctx["look"]
     out = {"id": blk["id"], "accounts": [], "auto": False, "align": True, "label": blk.get("label") or "",
            "lines": [], "after": [], "message": None, "message_warn": False}
+    if "{" in out["label"]:                  # 블록 라벨의 {account}·{service} — 블록 첫 계정 기준 (이름이 글자로 굳지 않게)
+        first = next((ctx["entries"][ln["account"]] for ln in blk["lines"] if ln["account"] in ctx["entries"]), None)
+        out["label"] = fill_tokens(out["label"], first, ctx["short_of"](first) if first else "")
     for ln in blk["lines"]:
         e = ctx["entries"].get(ln["account"])
         if e is None:
@@ -522,5 +532,5 @@ def materialize_auto(entries, key_of, data, show_scoped, label_on):
         keys = [w["key"] for w in u.get("windows") or [] if METRIC_RE.match(str(w["key"]))] or ["5h", "7d"]
         keys = [k for k in keys if e["windows"].get(k, True)][:2] or keys[:1]
         lines = [new_line(key_of(e), k, "") for k in keys]
-        blocks.append(new_block(lines, e["label"] if label_on else "", next_block_id(blocks), tail=show_scoped))
+        blocks.append(new_block(lines, "{account}" if label_on else "", next_block_id(blocks), tail=show_scoped))   # 이름은 토큰으로 — 계정이 바뀌면 따라간다
     return blocks

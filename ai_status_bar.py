@@ -99,6 +99,7 @@ DEFAULT_SETTINGS = {
     "official_hide_unsupported": True,
     "seen_providers": [],        # 자동 탐색을 한 번 돌린 제공자 — 새 제공자가 추가되면 그것만 한 번 더 탐색한다
     "discovered": [],            # 탐색이 한 번이라도 내놓은 폴더("provider|정규화 경로") — 지운 계정을 다시 붙이지 않는다
+    "names": {},                 # 직접 입력한 표시 이름 {계정 해시(또는 dir:폴더 해시): 이름} — 없으면 계정 ID. accounts.py
 }
 PROVIDERS = all_providers()
 
@@ -171,7 +172,20 @@ def load_settings():
     # 바 구성 — 이 키가 없는 이전 판 설정은 «auto»(계정마다 블록 하나 = 이전과 같은 화면)
     s["bar"] = bm.drop_accounts(bm.sanitize_bar(raw.get("bar")), {entry_key(e) for e in entries})
     s["discovered"] = acc.sanitize_discovered(raw.get("discovered"))
+    s["names"] = acc.sanitize_names(raw.get("names"))        # 이전 판 설정이면 None → StatusBar 시작 때 migrate_names
     return s
+
+
+def prepare_accounts(settings, providers=None):
+    """시작할 때 한 번: (이전 판이면) 표시 이름 이행 → 폴더 계정 바뀜 따라가기 → 표시 이름 다시 계산. 설정이 바뀌었나."""
+    providers = providers or PROVIDERS
+    changed = False
+    if settings.get("names") is None:
+        settings["names"] = acc.migrate_names(settings["entries"], providers)
+        changed = True
+    _, _, moved = acc.follow_accounts(settings["entries"], providers)
+    renamed = acc.apply_names(settings["entries"], providers, settings["names"])
+    return changed or moved or bool(renamed)
 
 
 def save_settings(s):
@@ -263,10 +277,16 @@ class StatusBar:
         # 처음 보는 폴더만 자동으로 붙인다 (같은 계정이면 그 항목의 다른 폴더로). 사용자가 지운 계정은 되살리지 않는다 — accounts.py
         try:
             _, changed = acc.startup_discover(self.settings, discovery_providers())
-            if changed:
-                save_settings(self.settings)
         except Exception as e:
+            changed = False
             applog.warn("startup_discover", e)
+        try:                                          # 표시 이름(계정 ID / 직접 입력) 이행 + 폴더 계정 바뀜 따라가기
+            changed = prepare_accounts(self.settings) or changed
+        except Exception as e:
+            self.settings["names"] = self.settings.get("names") or {}
+            applog.warn("prepare_accounts", e)
+        if changed:
+            save_settings(self.settings)
         migrate_old_shortcut()
         self.root = tk.Tk()
         self.root.title(APP_TITLE)
@@ -783,13 +803,33 @@ class StatusBar:
 
     def refresh_job(self):
         """메인 스레드에서 뜨는 조회 스냅샷 — 스레드는 이것만 만지고 self.data·self.settings·캐시 파일은 건드리지 않는다.
-        **저장된 설정(self.settings)만** 본다 — 설정 창 미리보기의 임시 오버라이드(_ov)는 절대 보지 않는다."""
+        **저장된 설정(self.settings)만** 본다 — 설정 창 미리보기의 임시 오버라이드(_ov)는 절대 보지 않는다.
+        뜨기 전에 폴더의 로그인 계정이 바뀐 것을 따른다(follow_accounts) — 이번 조회부터 새 계정으로."""
+        try:
+            self.follow_accounts()
+        except Exception as e:
+            applog.warn("follow_accounts", e)
         entries = [dict(e, alt_paths=list(e.get("alt_paths") or [])) for e in enabled_entries_of(self.settings)]
         return {"official": self.settings["data_source"] == "official",
                 "entries": entries,
                 "units": acc.fetch_units(entries, entry_key),
                 "accts": {entry_key(e): e.get("acct") or "" for e in entries},
                 "data": {k: dict(v) for k, v in self.data.items()}}
+
+    def follow_accounts(self):
+        """폴더의 로그인 계정이 바뀐 것을 자동으로 따른다 (accounts.follow_accounts) + 표시 이름을 계정 기준으로 다시.
+        새 계정을 따르게 된 항목은 이전 계정의 값·백오프를 버린다(캐시 키·알림 키는 계정 해시라 섞이지 않는다).
+        설정 창이 열려 있는 동안은 하지 않는다 — 창의 목록이 저장 때 덮어쓰므로. 그동안은 다른 계정이 된 폴더를 조회에서
+        빼기만 하고(⚠), 창을 닫으면(close_settings) 바로 따른다. 바뀌었으면 True."""
+        if self.settings_win:
+            return False
+        adopted, _added, moved = acc.follow_accounts(self.settings["entries"], PROVIDERS)
+        for e in adopted:
+            self.forget_entry_data(entry_key(e))
+        renamed = acc.apply_names(self.settings["entries"], PROVIDERS, self.settings["names"])
+        if moved or renamed:
+            save_settings(self.settings)
+        return bool(moved or renamed)
 
     @staticmethod
     def fetch_unit(u, official):
@@ -1511,7 +1551,8 @@ class StatusBar:
         for r in self.rows:
             p = get_provider(r["provider"])
             entries.append({"provider": r["provider"], "path": r["path"],
-                            "label": r["label"].get().strip() or p.label(r["path"]),
+                            "label": (r["label"].get().strip() if r["name_mode"].get() == "custom" else "")
+                            or acc.account_id_label(p, r),
                             "enabled": r["enabled"].get(),
                             "windows": {"5h": r["w5h"].get(), "7d": r["w7d"].get()},
                             "alt_paths": list(r.get("alt_paths") or []), "acct": r.get("acct") or ""})
@@ -1540,7 +1581,21 @@ class StatusBar:
             "official_hide_unsupported": self.v_hide.get(),
             "seen_providers": [p.id for p in PROVIDERS],
             "discovered": sorted(discovered),
+            "names": self.form_names_value(),
         }
+
+    def form_names_value(self):
+        """«직접 입력» 이름 → settings["names"] (계정에 묶음). «계정 ID» 로 둔 계정은 지운다. 목록에 없는 계정의 이름은 남긴다
+        (그 계정으로 다시 바뀌면 이전 이름이 돌아오게)."""
+        names = dict(getattr(self, "form_names", None) or self.settings.get("names") or {})
+        for r in getattr(self, "rows", []):
+            key = acc.name_key(r)
+            if r["name_mode"].get() == "custom" and r["label"].get().strip():
+                if names.get(key) != r["label"].get().strip()[:acc.NAME_MAX]:
+                    acc.set_name(names, key, r["label"].get())
+            else:
+                names.pop(key, None)
+        return names
 
     def fixed_choices(self):
         """«하나 고정» 콤보: 지금 폼에서 그려질 블록들 (auto 면 켜진 계정마다 하나 — id 가 항목 키라 이전 설정과 맞는다)."""
@@ -1617,18 +1672,23 @@ class StatusBar:
         h = self.h
         # 지금 빈 공간에서 실제로 잡힐 단계
         gap_w = (self.gaps[0][1] - self.gaps[0][0]) if self.gaps else 0
-        tier, need = None, 0
+        tier, need, full_need = None, 0, None
         for m in self.tiers(S):
             need = self.render_preview(c, S, h, mode=m)
+            full_need = need if full_need is None else full_need
             if gap_w and need <= gap_w:
                 tier = m
                 break
         if tier is None:                       # 못 잰 상태거나 아무것도 안 맞으면 가장 큰 단계로 보여준다
             tier = self.tiers(S)[0]
             need = self.render_preview(c, S, h, mode=tier)
-        c.configure(width=min(max(need + self.px(8), self.px(120)), self.px(700)))
+        win_w = self.settings_win.winfo_width()
+        cap = self.px(700) if win_w <= 1 else max(self.px(160), min(self.px(700), win_w - self.px(64)))   # 창보다 넓게 그리지 않는다
+        c.configure(width=min(max(need + self.px(8), self.px(120)), cap))
         if gap_w:
             txt = t("preview_hint", n=gap_w, tier=t(f"tier_{tier}"))
+            if tier != self.tiers(S)[0] and full_need:      # 왜 줄었는지와 어떻게 하면 더 보이는지
+                txt += chr(10) + t("preview_tier_why", full=full_need, gap=gap_w)
             if self.auto_adjusted:
                 txt += t("preview_auto_adjusted", policy=t(f"policy_{self.auto_adjusted}"))
             self.preview_hint.configure(text=txt)
@@ -1666,7 +1726,7 @@ class StatusBar:
         S["entries"] = sample
         S["fixed_entry"] = entry_key(sample[0])
         h = int(canvas["height"])
-        self.render_preview(canvas, S, h, entries=sample)
+        self.render_fit(canvas, S, h, int(canvas["width"]), entries=sample)     # 카드 폭보다 넓으면 같은 비율로 줄인다 (오른쪽이 잘리지 않게)
 
     # --- 창 ---
     def section(self, parent, key, row, hint=None):
@@ -1690,7 +1750,7 @@ class StatusBar:
         self.install_mode = install_mode
         self.fixed_combo = None                       # 탭이 만들어지기 전에는 없다 (이전 창의 것을 만지지 않게)
         w.title(f"{APP_TITLE} {t('win_setup') if install_mode else t('win_settings')}")
-        w.resizable(False, False)
+        w.resizable(True, True)                       # 작은 화면·높은 배율에서도 늘리고 줄일 수 있게 (탭 안은 세로 스크롤)
         w.attributes("-topmost", True)
         w.configure(bg="#f3f3f3")
         try:
@@ -1703,12 +1763,14 @@ class StatusBar:
                 style.theme_use(theme)
                 break
         style.configure("Card.TFrame", background="#ffffff")
+        style.configure("Card.TCheckbutton", background="#ffffff")
         style.configure("TNotebook", padding=(4, 4))
         style.configure("TNotebook.Tab", padding=(12, 4), font=("Segoe UI", 9))
 
         # 상단: 제목 줄 + 미리보기
         top = ttk.Frame(w, padding=(18, 10, 18, 4))
         top.pack(fill="x")
+        top.wrap_pad = 18 + 6                         # 줄바꿈 글의 기준 (fit_wraps)
         ttk.Label(top, text=APP_TITLE, font=("Segoe UI", 13, "bold")).grid(row=0, column=0, sticky="w")
         ttk.Label(top, text=f"v{__version__}  ·  " + t("preview_title"), foreground="#808080").grid(row=0, column=1, sticky="e")
         top.columnconfigure(0, weight=1)
@@ -1717,20 +1779,25 @@ class StatusBar:
         self.preview_canvas = tk.Canvas(pv, width=self.px(400), height=self.h, bg="#202020", highlightthickness=0, bd=0)
         self.preview_canvas.bind("<Motion>", lambda ev: None)
         self.preview_canvas.pack(padx=self.px(6), pady=self.px(2))
-        self.preview_hint = ttk.Label(top, text="", foreground="#404040", font=("Segoe UI", 9))
+        self.preview_hint = ttk.Label(top, text="", foreground="#404040", font=("Segoe UI", 9), wraplength=self.px(700), justify="left")
         self.preview_hint.grid(row=3, column=0, columnspan=2, sticky="w", pady=(4, 0))
-        ttk.Label(top, text=t("preview_note"), foreground="#808080", font=("Segoe UI", 8), wraplength=self.px(700), justify="left").grid(
-            row=4, column=0, columnspan=2, sticky="w")
+        note = ttk.Label(top, text=t("preview_note"), foreground="#808080", font=("Segoe UI", 8), wraplength=self.px(700), justify="left")
+        note.grid(row=4, column=0, columnspan=2, sticky="w")
         if install_mode:                                   # 첫 실행: 약관·자기 책임 고지를 처음부터 보이게
             ttk.Label(top, text=t("tos_note"), foreground="#a05020", font=("Segoe UI", 8), wraplength=self.px(700), justify="left").grid(
                 row=5, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
+        # 하단 버튼 — 탭보다 먼저 아래에 붙인다: 창이 작아지면 탭(스크롤)이 줄고 «저장»·«닫기» 는 늘 보인다
+        bt = ttk.Frame(w, padding=(18, 8, 18, 12))
+        bt.pack(side="bottom", fill="x")
         nb = ttk.Notebook(w)
         nb.pack(fill="both", expand=True, padx=14, pady=(6, 0))
         self.nb = nb
-        tabs = [ttk.Frame(nb, padding=(14, 8, 14, 12)) for _ in range(6)]
-        for fr, key in zip(tabs, ("tab_entries", "tab_layout", "tab_display", "tab_data", "tab_startup", "tab_about")):
-            nb.add(fr, text=t(key))
+        self.scroll_areas = [ScrollArea(nb, width=self.px(740), height=self.px(360)) for _ in range(6)]
+        for sa, key in zip(self.scroll_areas, ("tab_entries", "tab_layout", "tab_display", "tab_data", "tab_startup", "tab_about")):
+            nb.add(sa.outer, text=t(key))
+            sa.inner.columnconfigure(3, weight=1)
+        tabs = [sa.inner for sa in self.scroll_areas]
         self.pending_delete = []
         self.build_tab_entries(tabs[0])
         self.build_tab_layout(tabs[1])
@@ -1738,10 +1805,18 @@ class StatusBar:
         self.build_tab_data(tabs[3])
         self.build_tab_startup(tabs[4], install_mode)
         self.build_tab_about(tabs[5])
+        self.fit_wraps(w)
+        w.bind_all("<MouseWheel>", self.on_settings_wheel)
 
-        # 하단 버튼
-        bt = ttk.Frame(w, padding=(18, 8, 18, 12))
-        bt.pack(fill="x")
+        def compact(e, note=note):
+            """창이 낮으면(작은 화면·높은 배율) 머리의 보조 설명을 접어 탭(스크롤) 자리를 넓힌다."""
+            if e.widget is not w:
+                return
+            short = e.height < self.px(520)
+            if short == bool(note.grid_info()):
+                (note.grid_remove if short else note.grid)()
+        w.bind("<Configure>", compact, add="+")
+
         self.saved_label = ttk.Label(bt, text="", foreground="#1a7f37", font=("Segoe UI", 9, "bold"))
         self.saved_label.pack(side="left")
         if install_mode:
@@ -1759,10 +1834,57 @@ class StatusBar:
         except Exception:
             pass
         w.update_idletasks()
-        sw_, sh_ = w.winfo_screenwidth(), w.winfo_screenheight()
-        width, height = min(w.winfo_reqwidth(), self.px(800)), min(w.winfo_reqheight(), sh_ - 80)
-        w.geometry(f"{width}x{height}+{(sw_ - width) // 2}+{max(0, (sh_ - height) // 2 - 30)}")
+        width, height, x, y, mw, mh = self.settings_geometry(w.winfo_reqheight())
+        w.minsize(mw, mh)
+        w.geometry(f"{width}x{height}+{x}+{y}")
         w.focus_force()
+
+    def screen_size(self):
+        """작업 영역 크기(px) — 테스트가 작은 화면(1366x768 등)으로 바꿔 끼운다."""
+        return self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+
+    def settings_geometry(self, req_h):
+        """설정 창 크기: 폭은 px(800) (화면보다 넓으면 화면), 높이는 내용만큼(화면 − 작업 표시줄·제목줄 여유까지).
+        최소 크기도 화면 안에서. → (폭, 높이, x, y, 최소 폭, 최소 높이)"""
+        sw_, sh_ = self.screen_size()
+        avail_w, avail_h = sw_ - 20, sh_ - max(self.h, 40) - 50
+        width = min(self.px(800), avail_w)
+        height = min(max(req_h, self.px(560)), avail_h)
+        return (width, height, max(0, (sw_ - width) // 2), max(0, (avail_h - height) // 2),
+                min(self.px(620), avail_w), min(self.px(420), avail_h))
+
+    def fit_wraps(self, root):
+        """줄바꿈 라벨(wraplength>0)은 받은 칸 폭을 따라 줄바꿈한다 — 언어·DPI·창 크기가 달라도 창 밖으로 안 나가게."""
+        stack = [root]
+        while stack:
+            wdg = stack.pop()
+            stack.extend(wdg.winfo_children())
+            if isinstance(wdg, (tk.Label, ttk.Label, tk.Radiobutton)) and not getattr(wdg, "fixed_wrap", False):
+                try:
+                    wl = int(float(str(wdg.cget("wraplength")) or 0))
+                except (tk.TclError, ValueError):
+                    wl = 0
+                anchor = wdg.master
+                while anchor is not None and not hasattr(anchor, "wrap_pad"):
+                    anchor = anchor.master
+                if wl > 0 and anchor is not None:
+                    if isinstance(wdg, tk.Radiobutton):
+                        wdg.wrap_extra = self.px(26)
+                    follow_wrap(wdg, anchor)
+
+    def on_settings_wheel(self, e):
+        """설정 창의 마우스 휠 — 포인터 아래에서 가장 가까운 스크롤 영역을 굴린다 (콤보 목록 등 다른 창은 건드리지 않는다)."""
+        if not self.settings_win:
+            return
+        try:
+            wdg = self.settings_win.winfo_containing(e.x_root, e.y_root)
+        except (KeyError, tk.TclError):
+            return
+        while wdg is not None:
+            sa = getattr(wdg, "scroll_area", None)
+            if sa and sa.scroll(int(-e.delta / 120)):
+                return "break"
+            wdg = getattr(wdg, "master", None)
 
     # --- 탭 1: 계정 ---
     def build_tab_entries(self, f):
@@ -1770,39 +1892,53 @@ class StatusBar:
         self.rows_frame = ttk.Frame(f)
         self.rows_frame.grid(row=row, column=0, columnspan=4, sticky="ew")
         self.rows = []
+        self.form_names = dict(self.settings.get("names") or {})   # 창 안의 «직접 입력» 이름 (저장 때 settings["names"])
         for e in self.settings["entries"]:
-            self.rows.append(self.make_row(e["provider"], e["path"], e["label"], e["enabled"], e["windows"],
-                                           e.get("alt_paths"), e.get("acct")))
-        btns = ttk.Frame(f)
-        btns.grid(row=row + 1, column=0, columnspan=4, sticky="w", pady=(10, 0))
+            self.rows.append(self.row_from_entry(e))
+        btns = Flow(f)                                  # 좁으면 다음 줄로 (버튼이 잘리지 않게)
+        btns.grid(row=row + 1, column=0, columnspan=4, sticky="ew", pady=(10, 0))
         if sys.platform == "win32":
-            ttk.Button(btns, text=t("btn_add_account"), command=self.add_account).pack(side="left")
-        ttk.Button(btns, text=t("btn_add_folder"), command=self.add_folder_dialog).pack(side="left", padx=(6, 0))
-        ttk.Button(btns, text=t("btn_rescan"), command=self.rescan).pack(side="left", padx=(6, 0))
-        self.merge_btn = ttk.Button(btns, text=t("btn_merge_same"), command=self.merge_rows)
-        self.merge_btn.pack(side="left", padx=(6, 0))
-        ttk.Button(btns, text=t("btn_why_missing"), command=self.open_help).pack(side="left", padx=(6, 0))
+            btns.add(ttk.Button(btns, text=t("btn_add_account"), command=self.add_account))
+        btns.add(ttk.Button(btns, text=t("btn_add_folder"), command=self.add_folder_dialog))
+        btns.add(ttk.Button(btns, text=t("btn_rescan"), command=self.rescan))
+        self.merge_btn = btns.add(ttk.Button(btns, text=t("btn_merge_same"), command=self.merge_rows))
+        btns.add(ttk.Button(btns, text=t("btn_why_missing"), command=self.open_help))
         self.rescan_label = ttk.Label(f, text="", foreground="#404040", font=("Segoe UI", 9), wraplength=self.px(690), justify="left")
         self.rescan_label.grid(row=row + 2, column=0, columnspan=4, sticky="w", pady=(6, 0))
         self.rebuild_rows()
 
-    def make_row(self, provider, path, label, enabled, windows, alt_paths=None, acct=""):
+    def make_row(self, provider, path, label, enabled, windows, alt_paths=None, acct="", mode="id"):
         r = {"provider": provider, "path": path, "alt_paths": list(alt_paths or []), "acct": acct or "",
              "enabled": self.watch_var(tk.BooleanVar(value=enabled)),
-             "label": self.watch_var(tk.StringVar(value=label)),
+             "name_mode": self.watch_var(tk.StringVar(value=mode)),     # "id" = 계정 ID 그대로 / "custom" = 직접 입력
+             "label": self.watch_var(tk.StringVar(value=label)),        # 입력칸 글자 = 지금 표시 이름
              "w5h": self.watch_var(tk.BooleanVar(value=windows.get("5h", True))),
              "w7d": self.watch_var(tk.BooleanVar(value=windows.get("7d", True)))}
         return r
 
     def row_from_entry(self, e):
-        return self.make_row(e["provider"], e["path"], e["label"], e.get("enabled", True), e.get("windows") or {},
-                             e.get("alt_paths"), e.get("acct"))
+        names = getattr(self, "form_names", None)
+        if names is None:
+            names = self.settings.get("names") or {}
+        p = get_provider(e["provider"])
+        custom = names.get(acc.name_key(e))
+        label = custom or acc.account_id_label(p, e)
+        return self.make_row(e["provider"], e["path"], label, e.get("enabled", True), e.get("windows") or {},
+                             e.get("alt_paths"), e.get("acct"), "custom" if custom else "id")
+
+    def row_name_refresh(self, r):
+        """행의 계정이 바뀌었을 때(다시 탐색·다시 로그인) 이름을 그 계정 기준으로 — 저장된 직접 입력 이름, 없으면 계정 ID."""
+        custom = self.form_names.get(acc.name_key(r))
+        r["name_mode"].set("custom" if custom else "id")
+        r["label"].set(custom or acc.account_id_label(get_provider(r["provider"]), r))
 
     def row_status(self, r):
         """(색, 짧은 글, 만료 여부)  — 연결됨 / 오류 / 만료(마지막 값 N시간 전) / 미확인"""
         d = self.data.get(entry_key(r)) or {}
         info = self.entry_info(r)
         expired = not info.get("connected")
+        if info.get("reason") == "err_account_changed":
+            return "#d23f31", t("st_account_changed"), False     # 다시 로그인이 아니라 «따라가기» — 창을 닫거나 «다시 탐색»
         if d.get("error") or expired:
             if d.get("usage"):
                 age = bm.stale_seconds(d, datetime.now(), self.official(), self.stale_after())
@@ -1821,59 +1957,132 @@ class StatusBar:
             self.merge_btn.configure(state="normal" if acc.duplicate_groups(self.rows) else "disabled")
         if not self.rows:
             ttk.Label(self.rows_frame, text=t("no_entries_row"), foreground="#a05020", wraplength=self.px(680), justify="left").grid(row=0, column=0, sticky="w")
+            self.fit_wraps(self.rows_frame)
             self.preview_dirty()
             return
         dup = {i for g in acc.duplicate_groups(self.rows) for i in g}
+        self.rows_frame.columnconfigure(0, weight=1)
         for i, r in enumerate(self.rows):
-            p = get_provider(r["provider"])
-            card = tk.Frame(self.rows_frame, bg="#ffffff", highlightthickness=1, highlightbackground="#dcdcdc", padx=10, pady=6)
-            card.grid(row=i, column=0, sticky="ew", pady=(0, 6))
-            self.rows_frame.columnconfigure(0, weight=1)
-            ttk.Checkbutton(card, variable=r["enabled"]).grid(row=0, column=0, rowspan=2, padx=(0, 6))
-            tk.Label(card, text=p.name, bg="#ffffff", fg="#808080", font=("Segoe UI", 8), anchor="w", width=16).grid(row=0, column=2, sticky="w")
-            tags = []
-            if cc.orca_profile_id(r["path"]) and r["provider"] == "claude_code":
-                tags.append("Orca")
-            if acc.is_managed(r["path"], CONFIG_DIR):
-                tags.append(t("tag_app_folder"))
-            if len(acc.entry_paths(r)) > 1:
-                tags.append(t("tag_more_folders", n=len(acc.entry_paths(r)) - 1))
-            if i in dup:
-                tags.append(t("tag_same_account"))
-            foreign = acc.foreign_paths(p, r)              # 다른 계정으로 바뀐 폴더 — «다시 탐색»·«다시 로그인» 이 확정한다
-            if foreign:
-                tags.append(t("tag_account_changed", n=len(foreign)))
-            col, txt, expired = self.row_status(r)
-            relogin = expired and bool(p.login_args) and sys.platform == "win32"
-            path_txt = short_path(r["path"]) + (f"   [{' · '.join(tags)}]" if tags else "")
-            tk.Label(card, text=path_txt, bg="#ffffff", fg="#707070", font=("Segoe UI", 8), anchor="w").grid(
-                row=1, column=2, columnspan=3 if relogin else 4, sticky="w")
-            ttk.Entry(card, textvariable=r["label"], width=13).grid(row=0, column=3, sticky="w", padx=(6, 10))
-            wf = tk.Frame(card, bg="#ffffff")
-            wf.grid(row=0, column=4, sticky="w")
-            ttk.Checkbutton(wf, text="5h", variable=r["w5h"]).pack(side="left")
-            ttk.Checkbutton(wf, text="7d", variable=r["w7d"]).pack(side="left", padx=(4, 0))
-            sf = tk.Frame(card, bg="#ffffff")
-            sf.grid(row=0, column=5, sticky="w", padx=(12, 0))
-            tk.Canvas(sf, width=10, height=10, bg="#ffffff", highlightthickness=0).pack(side="left")
-            sf.winfo_children()[0].create_oval(1, 1, 9, 9, fill=col, outline=col)
-            tk.Label(sf, text=txt, bg="#ffffff", fg=col, font=("Segoe UI", 8)).pack(side="left", padx=(4, 0))
-            if relogin:                                 # 상태 글 바로 아래 — 행 폭을 늘리지 않는다
-                ttk.Button(card, text=t("btn_relogin"), command=lambda r=r: self.relogin(r)).grid(
-                    row=1, column=5, sticky="w", padx=(12, 0), pady=(2, 0))
-            right = tk.Frame(card, bg="#ffffff")
-            right.grid(row=0, column=6, rowspan=2, sticky="e", padx=(12, 0))
-            card.columnconfigure(6, weight=1)
-            if p.supports_official:
-                linked = cc.statusline_installed(r["path"])
-                ttk.Button(right, text=t("btn_statusline_uninstall" if linked else "btn_statusline_install"), width=14,
-                           command=lambda r=r: self.toggle_statusline(r)).pack(side="left", padx=(0, 8))
-            ttk.Button(right, text="▲", width=2, command=lambda r=r: self.move_row(r, -1)).pack(side="left")
-            ttk.Button(right, text="▼", width=2, command=lambda r=r: self.move_row(r, 1)).pack(side="left")
-            ttk.Button(right, text="✕", width=2, command=lambda r=r: self.remove_row(r)).pack(side="left", padx=(4, 0))
+            self.build_row_card(i, r, i in dup)
         self.refresh_fixed_combo()
         self.refresh_block_editor_choices()
         self.preview_dirty()
+
+    NAME_MODES = ("id", "custom")
+
+    def build_row_card(self, i, r, dup):
+        """항목 행 = 카드 3줄 + 오른쪽 버튼 칸(폭 고정).
+          1줄: 서비스 · ● 상태 (해야 할 일이 있으면 그 말까지)
+          2줄: 표시 이름 [계정 ID / 직접 입력] [이름] · 5h 7d
+          3줄: 폴더 · 태그 · 오류 (길면 가운데를 … 로 — 버튼을 밀어내지 않는다)
+        오른쪽: ▲ ▼ ✕ 와 그 아래 «다시 로그인»·«상태줄 연결». 글자 길이·언어·DPI 와 상관없이 창 안에 남는다."""
+        p = get_provider(r["provider"])
+        card = tk.Frame(self.rows_frame, bg="#ffffff", highlightthickness=1, highlightbackground="#dcdcdc", padx=10, pady=6)
+        card.grid(row=i, column=0, sticky="ew", pady=(0, 6))
+        card.columnconfigure(1, weight=1)
+        ttk.Checkbutton(card, variable=r["enabled"], style="Card.TCheckbutton").grid(row=0, column=0, rowspan=3, sticky="n", padx=(0, 6), pady=(2, 0))
+        tags = []
+        if cc.orca_profile_id(r["path"]) and r["provider"] == "claude_code":
+            tags.append("Orca")
+        if acc.is_managed(r["path"], CONFIG_DIR):
+            tags.append(t("tag_app_folder"))
+        if len(acc.entry_paths(r)) > 1:
+            tags.append(t("tag_more_folders", n=len(acc.entry_paths(r)) - 1))
+        if dup:
+            tags.append(t("tag_same_account"))
+        foreign = acc.foreign_paths(p, r)              # 다른 계정으로 바뀐 폴더 — 창을 닫으면(또는 «다시 탐색») 따라간다
+        if foreign:
+            tags.append(t("tag_account_changed", n=len(foreign)))
+        col, txt, expired = self.row_status(r)
+        relogin = expired and bool(p.login_args) and sys.platform == "win32"
+        # 1줄
+        top = tk.Frame(card, bg="#ffffff")
+        top.grid(row=0, column=1, sticky="ew")
+        top.columnconfigure(2, weight=1)
+        svc = tk.Label(top, text=p.name, bg="#ffffff", fg="#505050", font=("Segoe UI", 9, "bold"), anchor="w")
+        svc.grid(row=0, column=0, sticky="w")
+        dot = tk.Canvas(top, width=10, height=10, bg="#ffffff", highlightthickness=0)
+        dot.grid(row=0, column=1, padx=(10, 4))
+        dot.create_oval(1, 1, 9, 9, fill=col, outline=col)
+        if relogin:
+            txt += "  — " + t("st_do_relogin")
+        elided_label(top, txt, bg="#ffffff", fg=col, font=("Segoe UI", 8)).grid(row=0, column=2, sticky="ew")
+        # 2줄: 표시 이름 — 좁으면 5h/7d 가 다음 줄로 (Flow)
+        mid = Flow(card, style="Card.TFrame")
+        mid.grid(row=1, column=1, sticky="ew", pady=(3, 0))
+        name_box = tk.Frame(mid, bg="#ffffff")
+        tk.Label(name_box, text=t("name_label"), bg="#ffffff", fg="#707070", font=("Segoe UI", 8)).pack(side="left")
+        names = [t("name_mode_" + m) for m in self.NAME_MODES]
+        mode_cb = ttk.Combobox(name_box, values=names, state="readonly", width=self.chars_for(names))
+        mode_cb.current(self.NAME_MODES.index(r["name_mode"].get()) if r["name_mode"].get() in self.NAME_MODES else 0)
+        mode_cb.pack(side="left", padx=(4, 4))
+        ent = ttk.Entry(name_box, textvariable=r["label"], width=16)
+        ent.pack(side="left")
+        mid.add(name_box)
+
+        def on_mode(_e=None, r=r, cb=mode_cb, ent=ent):
+            mode = self.NAME_MODES[max(0, cb.current())]
+            r["name_mode"].set(mode)
+            if mode == "id":
+                r["label"].set(acc.account_id_label(get_provider(r["provider"]), r))
+                ent.configure(state="readonly")
+            else:
+                ent.configure(state="normal")
+                ent.focus_set()
+                ent.select_range(0, "end")
+        mode_cb.bind("<<ComboboxSelected>>", on_mode)
+        if r["name_mode"].get() != "custom":
+            ent.configure(state="readonly")
+        mid.add(ttk.Checkbutton(mid, text="5h", variable=r["w5h"], style="Card.TCheckbutton"), gap=12)
+        mid.add(ttk.Checkbutton(mid, text="7d", variable=r["w7d"], style="Card.TCheckbutton"), gap=4)
+        # 3줄: 폴더 · 태그 · 오류
+        info = short_path(r["path"], limit=200) + (f"   [{' · '.join(tags)}]" if tags else "")
+        err = (self.data.get(entry_key(r)) or {}).get("error")
+        if err and not foreign:
+            info += "   ⚠ " + tr_error(err)
+        path_lbl = elided_label(card, info, bg="#ffffff", fg="#707070", font=("Segoe UI", 8))
+        path_lbl.grid(row=2, column=1, sticky="ew", pady=(3, 0))
+        # 오른쪽 버튼 칸 (폭 고정: ▲ ▼ ✕ 만) — 어떤 글자 길이에서도 창 안
+        right = tk.Frame(card, bg="#ffffff")
+        right.grid(row=0, column=2, rowspan=3, sticky="ne", padx=(10, 0))
+        ttk.Button(right, text="▲", width=2, command=lambda r=r: self.move_row(r, -1)).pack(side="left")
+        ttk.Button(right, text="▼", width=2, command=lambda r=r: self.move_row(r, 1)).pack(side="left")
+        ttk.Button(right, text="✕", width=2, command=lambda r=r: self.remove_row(r)).pack(side="left", padx=(4, 0))
+        # 할 일 버튼(다시 로그인·상태줄 연결): 1줄 오른쪽에 들어가면 거기, 좁으면 4줄로 내려간다 (둘 중 하나만 보인다)
+        acts = []
+        if relogin:
+            acts.append((t("btn_relogin"), lambda r=r: self.relogin(r)))
+        if p.supports_official:
+            linked = cc.statusline_installed(r["path"])
+            acts.append((t("btn_statusline_uninstall" if linked else "btn_statusline_install"), lambda r=r: self.toggle_statusline(r)))
+        if acts:
+            inline = tk.Frame(top, bg="#ffffff")
+            below = Flow(card, style="Card.TFrame")
+            for k, (label, cmd) in enumerate(acts):
+                ttk.Button(inline, text=label, command=cmd).pack(side="left", padx=(6 if k else 0, 0))
+                below.add(ttk.Button(below, text=label, command=cmd))
+            state = {"inline": None}
+
+            def place_acts(_e=None, top=top, svc=svc, dot=dot, inline=inline, below=below, state=state):
+                try:
+                    tw = top.winfo_width()
+                    if tw <= 1:
+                        return
+                    fits = tw >= svc.winfo_reqwidth() + dot.winfo_reqwidth() + 14 + self.px(110) + inline.winfo_reqwidth() + 8
+                    if fits == state["inline"]:
+                        return
+                    state["inline"] = fits
+                    if fits:
+                        below.grid_remove()
+                        inline.grid(row=0, column=3, sticky="e", padx=(8, 0))
+                    else:
+                        inline.grid_remove()
+                        below.grid(row=3, column=1, columnspan=2, sticky="ew", pady=(4, 0))
+                except tk.TclError:
+                    pass
+            top.bind("<Configure>", place_acts, add="+")
+            below.grid(row=3, column=1, columnspan=2, sticky="ew", pady=(4, 0))   # 크기를 알기 전엔 아래 (잘리지 않는 쪽)
+        return card
 
     def remove_row(self, r):
         """항목 삭제. 앱이 만든 계정 폴더면 «폴더도 지울까요?» — 예를 골라도 실제 삭제는 «저장» 때 (버리면 아무것도 안 지운다)."""
@@ -1941,61 +2150,69 @@ class StatusBar:
         self.layout_cards = []
         for i, name in enumerate(bm.PRESETS):
             card = tk.Frame(grid, bg="#ffffff", highlightthickness=1, highlightbackground="#d0d0d0", cursor="hand2", padx=6, pady=4)
-            card.grid(row=i // 3, column=i % 3, padx=(0, 8) if i % 3 < 2 else 0, pady=(0, 8), sticky="nsew")
-            grid.columnconfigure(i % 3, weight=1)
             cv = tk.Canvas(card, width=self.px(214), height=self.h, bg="#202020", highlightthickness=0, bd=0)
             cv.pack(anchor="w")
             row_ = tk.Frame(card, bg="#ffffff")
             row_.pack(anchor="w", fill="x", pady=(3, 0))
             tk.Label(row_, text=t(f"lp_{name}"), bg="#ffffff", font=("Segoe UI", 9, "bold"), anchor="w").pack(side="left")
-            tk.Label(card, text=t(f"lp_{name}_desc"), bg="#ffffff", fg="#707070", font=("Segoe UI", 8), anchor="w",
-                     wraplength=self.px(214), justify="left").pack(anchor="w")
+            desc = tk.Label(card, text=t(f"lp_{name}_desc"), bg="#ffffff", fg="#707070", font=("Segoe UI", 8), anchor="w",
+                            wraplength=self.px(214), justify="left")
+            desc.fixed_wrap = True                       # 카드 폭(그림 폭)에 맞춘 줄바꿈 그대로
+            desc.pack(anchor="w")
             for wdg in (card, cv, row_, *row_.winfo_children(), *card.winfo_children()):
                 wdg.bind("<Button-1>", lambda e, n=name: self.apply_layout_preset(n))
             self.layout_cards.append((name, card, cv))
+        self.reflow_cards(grid, [card for _n, card, _cv in self.layout_cards], self.px(214) + self.px(12) + 8)
 
         row = self.section(f, "sec_layout", row + 1, hint="layout_hint")
-        mf = ttk.Frame(f)
-        mf.grid(row=row, column=0, columnspan=4, sticky="w")
+        mf = Flow(f, gap=14)
+        mf.grid(row=row, column=0, columnspan=4, sticky="ew")
         for val in bm.LAYOUTS:
-            ttk.Radiobutton(mf, text=t(f"layout_{val}"), variable=self.v_layout, value=val,
-                            command=self.on_layout_mode).pack(side="left", padx=(0, 14))
-        # 블록 편집기 (스크롤)
-        outer = tk.Frame(f, bg="#f3f3f3", highlightthickness=1, highlightbackground="#dcdcdc")
-        outer.grid(row=row + 1, column=0, columnspan=4, sticky="ew", pady=(6, 0))
-        self.blocks_canvas = tk.Canvas(outer, height=self.px(210), bg="#f3f3f3", highlightthickness=0, bd=0)
-        sb = ttk.Scrollbar(outer, orient="vertical", command=self.blocks_canvas.yview)
-        self.blocks_canvas.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
-        self.blocks_canvas.pack(side="left", fill="both", expand=True)
-        self.blocks_frame = tk.Frame(self.blocks_canvas, bg="#f3f3f3")
-        self.blocks_canvas.create_window((0, 0), window=self.blocks_frame, anchor="nw")
-        self.blocks_frame.bind("<Configure>", lambda e: self.blocks_canvas.configure(scrollregion=self.blocks_canvas.bbox("all")))
-        wheel = lambda e: self.blocks_canvas.yview_scroll(int(-e.delta / 120), "units")
-        self.blocks_canvas.bind("<Enter>", lambda e: self.blocks_canvas.bind_all("<MouseWheel>", wheel))
-        self.blocks_canvas.bind("<Leave>", lambda e: self.blocks_canvas.unbind_all("<MouseWheel>"))
+            mf.add(ttk.Radiobutton(mf, text=t(f"layout_{val}"), variable=self.v_layout, value=val, command=self.on_layout_mode))
+        # 블록 편집기 — 탭 전체가 스크롤되므로 따로 스크롤하지 않는다 (폭은 탭 폭에 맞춤)
+        self.blocks_frame = tk.Frame(f, bg="#f3f3f3", highlightthickness=1, highlightbackground="#dcdcdc")
+        self.blocks_frame.grid(row=row + 1, column=0, columnspan=4, sticky="ew", pady=(6, 0))
         bt = ttk.Frame(f)
-        bt.grid(row=row + 2, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        bt.grid(row=row + 2, column=0, columnspan=4, sticky="ew", pady=(6, 0))
         self.add_block_btn = ttk.Button(bt, text=t("btn_add_block"), command=self.add_block)
-        self.add_block_btn.pack(side="left")
-        ttk.Label(bt, text=t("layout_text_hint"), foreground="#808080", font=("Segoe UI", 8)).pack(side="left", padx=(10, 0))
+        self.add_block_btn.grid(row=0, column=0, sticky="nw")
+        hint = ttk.Label(bt, text=t("layout_text_hint"), foreground="#808080", font=("Segoe UI", 8), wraplength=self.px(520), justify="left")
+        hint.grid(row=0, column=1, sticky="ew", padx=(10, 0))
+        bt.columnconfigure(1, weight=1)
 
         row = self.section(f, "sec_layout_look", row + 3)
-        lf = ttk.Frame(f)
-        lf.grid(row=row, column=0, columnspan=4, sticky="w")
-        ttk.Label(lf, text=t("look_reset")).pack(side="left")
+        lf = Flow(f, gap=8)                              # 좁은 창·긴 언어에서는 다음 줄로
+        lf.grid(row=row, column=0, columnspan=4, sticky="ew")
+        lf.add(ttk.Label(lf, text=t("look_reset")))
         for val in bm.RESET_FORMATS:
-            ttk.Radiobutton(lf, text=t(f"look_reset_{val}"), variable=self.v_reset_fmt, value=val).pack(side="left", padx=(8, 0))
-        lf2 = ttk.Frame(f)
-        lf2.grid(row=row + 1, column=0, columnspan=4, sticky="w", pady=(4, 0))
+            lf.add(ttk.Radiobutton(lf, text=t(f"look_reset_{val}"), variable=self.v_reset_fmt, value=val))
+        lf2 = Flow(f, gap=14)
+        lf2.grid(row=row + 1, column=0, columnspan=4, sticky="ew", pady=(4, 0))
         for key, var, lo, hi, step, unit in (("look_bar_w", self.v_bar_w, *bm.BAR_W_RANGE, 10, "px"),
                                              ("look_font", self.v_font, *bm.FONT_RANGE, 5, "%"),
                                              ("look_warn", self.v_warn, 1, 99, 5, "%"),
                                              ("look_danger", self.v_danger, 2, 100, 5, "%")):
-            ttk.Label(lf2, text=t(key)).pack(side="left", padx=(0, 4))
-            ttk.Spinbox(lf2, from_=lo, to=hi, increment=step, width=5, textvariable=var).pack(side="left")
-            ttk.Label(lf2, text=unit, foreground="#808080").pack(side="left", padx=(2, 14))
+            g = ttk.Frame(lf2)                           # 이름 · 숫자 · 단위는 한 덩어리로 같이 움직인다
+            ttk.Label(g, text=t(key)).pack(side="left", padx=(0, 4))
+            ttk.Spinbox(g, from_=lo, to=hi, increment=step, width=5, textvariable=var).pack(side="left")
+            ttk.Label(g, text=unit, foreground="#808080").pack(side="left", padx=(2, 0))
+            lf2.add(g)
         self.rebuild_block_editor()
+
+    def reflow_cards(self, grid, cards, card_w):
+        """카드 열 수를 탭 폭에 맞춘다 (최대 3열, 좁으면 2열·1열 — 오른쪽 카드가 잘리지 않게)."""
+        state = {"n": 0}
+
+        def regrid(n):
+            if n == state["n"]:
+                return
+            state["n"] = n
+            for c in range(3):
+                grid.columnconfigure(c, weight=1 if c < n else 0)
+            for i, card in enumerate(cards):
+                card.grid(row=i // n, column=i % n, padx=(0, 8) if i % n < n - 1 else 0, pady=(0, 8), sticky="nsew")
+        grid.bind("<Configure>", lambda e: regrid(max(1, min(3, e.width // max(1, card_w)))), add="+")
+        regrid(3)                                        # 처음엔 3열 (창 크기가 정해지면 맞춘다)
 
     def make_line_form(self, ln):
         return {"account": ln["account"], "metric": ln["metric"],
@@ -2035,8 +2252,11 @@ class StatusBar:
         custom = self.v_layout.get() == "custom"
         self.add_block_btn.configure(state="normal" if custom and len(self.bar_blocks) < bm.MAX_BLOCKS else "disabled")
         if not custom:
-            tk.Label(self.blocks_frame, text=t("layout_auto_note"), bg="#f3f3f3", fg="#606060", font=("Segoe UI", 9),
-                     wraplength=self.px(660), justify="left").pack(anchor="w", padx=10, pady=10)
+            lbl = tk.Label(self.blocks_frame, text=t("layout_auto_note"), bg="#f3f3f3", fg="#606060", font=("Segoe UI", 9),
+                           wraplength=self.px(660), justify="left")
+            lbl.wrap_extra = 10 + 2 + 4                  # 블록 칸의 오른쪽 여백·테두리
+            lbl.pack(anchor="w", padx=10, pady=10)
+            self.fit_wraps(self.blocks_frame)
             return
         accs, mets = self.account_choices(), self.metric_choices()
         self._combos = []
@@ -2045,16 +2265,23 @@ class StatusBar:
             card.pack(fill="x", padx=6, pady=(6, 0))
             head = tk.Frame(card, bg="#ffffff")
             head.pack(fill="x")
-            tk.Label(head, text=t("block_n", n=bi + 1), bg="#ffffff", font=("Segoe UI", 9, "bold")).pack(side="left")
-            tk.Label(head, text=t("block_label"), bg="#ffffff", fg="#707070", font=("Segoe UI", 8)).pack(side="left", padx=(10, 2))
-            ttk.Entry(head, textvariable=bf["label"], width=12).pack(side="left")
-            ttk.Checkbutton(head, text=t("block_tail"), variable=bf["tail"]).pack(side="left", padx=(10, 0))
             for txt, cmd in (("✕", lambda b=bf: self.remove_block(b)), ("▼", lambda b=bf: self.move_block(b, 1)),
-                             ("▲", lambda b=bf: self.move_block(b, -1))):
+                             ("▲", lambda b=bf: self.move_block(b, -1))):   # 오른쪽 버튼을 먼저 — 좁아져도 버튼은 안 잘린다
                 ttk.Button(head, text=txt, width=2, command=cmd).pack(side="right")
+            hf = Flow(head, gap=10, style="Card.TFrame")  # 버튼을 뺀 나머지 폭에서, 넘치면 다음 줄로
+            hf.pack(side="left", fill="x", expand=True)
+            hf.add(tk.Label(hf, text=t("block_n", n=bi + 1), bg="#ffffff", font=("Segoe UI", 9, "bold")))
+            g = tk.Frame(hf, bg="#ffffff")
+            tk.Label(g, text=t("block_label"), bg="#ffffff", fg="#707070", font=("Segoe UI", 8)).pack(side="left", padx=(0, 2))
+            self.token_combo(g, bf["label"], self.BLOCK_LABEL_CHOICES, width=14).pack(side="left")
+            hf.add(g)
+            hf.add(ttk.Checkbutton(hf, text=t("block_tail"), variable=bf["tail"], style="Card.TCheckbutton"))
             for li, lf in enumerate(bf["lines"]):
                 lr = tk.Frame(card, bg="#ffffff")
-                lr.pack(fill="x", pady=(3, 0))
+                lr.pack(fill="x", pady=(5, 0))
+                for txt, cmd in (("✕", lambda b=bf, l_=lf: self.remove_line(b, l_)), ("▼", lambda b=bf, l_=lf: self.move_line(b, l_, 1)),
+                                 ("▲", lambda b=bf, l_=lf: self.move_line(b, l_, -1))):
+                    ttk.Button(lr, text=txt, width=2, command=cmd).pack(side="right")
                 tk.Label(lr, text=f"{li + 1}", bg="#ffffff", fg="#909090", width=2).pack(side="left")
                 ca = ttk.Combobox(lr, values=[n for _, n in accs], state="readonly", width=18)
                 ca.pack(side="left")
@@ -2071,12 +2298,14 @@ class StatusBar:
                     cm.set(bm.metric_name(lf["metric"]))
                 cm.bind("<<ComboboxSelected>>", lambda e, lf=lf, c=cm, m=mets: self.on_line_metric(lf, c, m))
                 self._combos.append((ca, cm, lf))
-                ttk.Entry(lr, textvariable=lf["text"], width=12).pack(side="left", padx=(4, 0))
+                lr2 = Flow(card, gap=6, style="Card.TFrame")  # 둘째 줄: 줄 글자 · 보일 요소 (좁으면 다음 줄로)
+                lr2.pack(fill="x", pady=(2, 0), padx=(self.px(20), 0))
+                g = tk.Frame(lr2, bg="#ffffff")
+                tk.Label(g, text=t("line_text"), bg="#ffffff", fg="#707070", font=("Segoe UI", 8)).pack(side="left", padx=(0, 2))
+                self.token_combo(g, lf["text"], self.LINE_TEXT_CHOICES, width=16).pack(side="left")
+                lr2.add(g)
                 for k in bm.SHOW_KEYS:
-                    ttk.Checkbutton(lr, text=t(f"show_{k}"), variable=lf["show"][k]).pack(side="left", padx=(4, 0))
-                for txt, cmd in (("✕", lambda b=bf, l_=lf: self.remove_line(b, l_)), ("▼", lambda b=bf, l_=lf: self.move_line(b, l_, 1)),
-                                 ("▲", lambda b=bf, l_=lf: self.move_line(b, l_, -1))):
-                    ttk.Button(lr, text=txt, width=2, command=cmd).pack(side="right")
+                    lr2.add(ttk.Checkbutton(lr2, text=t(f"show_{k}"), variable=lf["show"][k], style="Card.TCheckbutton"))
             ab = ttk.Button(card, text=t("btn_add_line"), command=lambda b=bf: self.add_line(b))
             ab.pack(anchor="w", pady=(4, 2))
             if len(bf["lines"]) >= bm.MAX_LINES:
@@ -2084,6 +2313,40 @@ class StatusBar:
         if not self.bar_blocks:
             tk.Label(self.blocks_frame, text=t("layout_empty"), bg="#f3f3f3", fg="#a05020", font=("Segoe UI", 9)).pack(anchor="w", padx=10, pady=10)
         self.preview_dirty()
+
+    # 줄 글자·블록 라벨: 저장 값(토큰)  ↔  보이는 이름. 목록에 없는 글자는 그대로(직접 입력 — 토큰도 쓸 수 있다)
+    LINE_TEXT_CHOICES = (("", "txt_metric"), ("{metric}", "txt_metric"), ("{account}", "txt_account"), ("{service} {account}", "txt_service_account"),
+                         ("{account} {metric}", "txt_account_metric"))
+    BLOCK_LABEL_CHOICES = (("", "txt_none"), ("{service}", "txt_service"), ("{account}", "txt_account"))
+
+    @staticmethod
+    def chars_for(texts, minimum=0):
+        """콤보 폭(글자 수 단위 = «0» 폭)을 실제 글자 폭으로 — 한글·일본어는 «0» 보다 넓어 len() 으로 잡으면 잘린다."""
+        import tkinter.font as tkfont
+        try:
+            f = tkfont.nametofont("TkDefaultFont")
+            unit = max(1, f.measure("0"))
+            need = max((f.measure(x) for x in texts), default=0)
+            return max(minimum, -(-need // unit) + 2)
+        except tk.TclError:
+            return max(minimum, max((len(x) for x in texts), default=0) + 2)
+
+    def token_combo(self, parent, var, choices, width=14):
+        """토큰({account} 등)을 일반 이름(«계정 이름» 등)으로 보여 주는 편집 가능한 콤보. var 에는 저장 값(토큰)이 든다."""
+        to_name = {raw: t(key) for raw, key in choices}
+        to_raw = {}
+        for raw, key in choices:
+            to_raw.setdefault(t(key), raw)                 # 같은 이름이 둘이면 앞의 저장 값 («» 와 {metric} 은 같은 뜻)
+        shown = tk.StringVar(value=to_name.get(var.get(), var.get()))
+        cb = ttk.Combobox(parent, textvariable=shown, values=list(to_raw), width=self.chars_for(list(to_raw), width))
+
+        def sync(*_):
+            raw = to_raw.get(shown.get(), shown.get())
+            if var.get() != raw:
+                var.set(raw)
+        shown.trace_add("write", sync)
+        cb.shown_var = shown                               # 참조 유지 (변수가 GC 되지 않게)
+        return cb
 
     def refresh_block_editor_choices(self):
         """계정 라벨·목록이 바뀌면 콤보 글자만 다시 (선택은 키로 유지)."""
@@ -2321,49 +2584,49 @@ class StatusBar:
         self.preset_cards = []
         for i, (key, values) in enumerate(self.PRESETS):
             card = tk.Frame(grid, bg="#ffffff", highlightthickness=1, highlightbackground="#d0d0d0", cursor="hand2", padx=8, pady=4)
-            card.grid(row=i // 3, column=i % 3, padx=(0, 8) if i % 3 < 2 else 0, pady=(0, 8), sticky="nsew")
-            grid.columnconfigure(i % 3, weight=1)
             cv = tk.Canvas(card, width=self.px(214), height=self.px(24), bg="#202020", highlightthickness=0, bd=0)
             cv.pack(anchor="w")
             self.draw_preset_card(cv, values)
-            row_ = tk.Frame(card, bg="#ffffff")
-            row_.pack(anchor="w", fill="x", pady=(3, 0))
-            tk.Label(row_, text=t(f"preset_{key}"), bg="#ffffff", font=("Segoe UI", 9, "bold"), anchor="w").pack(side="left")
-            tk.Label(row_, text="  " + t(f"preset_{key}_desc"), bg="#ffffff", fg="#707070", font=("Segoe UI", 8), anchor="w").pack(side="left")
-            for wdg in (card, cv, row_, *row_.winfo_children()):
+            name_l = tk.Label(card, text=t(f"preset_{key}"), bg="#ffffff", font=("Segoe UI", 9, "bold"), anchor="w")
+            name_l.pack(anchor="w", pady=(3, 0))
+            desc = tk.Label(card, text=t(f"preset_{key}_desc"), bg="#ffffff", fg="#707070", font=("Segoe UI", 8), anchor="w",
+                            wraplength=self.px(214), justify="left")    # 이름 아래 줄 (한 줄에 두면 긴 언어에서 잘린다)
+            desc.fixed_wrap = True
+            desc.pack(anchor="w")
+            for wdg in (card, cv, name_l, desc):
                 wdg.bind("<Button-1>", lambda e, v=values: self.apply_preset(v))
             self.preset_cards.append((key, values, card))
+        self.reflow_cards(grid, [c for _k, _v, c in self.preset_cards], self.px(214) + 16 + 8 + 2)
 
         # 표시 방식
         row = self.section(f, "sec_mode", row + 1)
-        mf = ttk.Frame(f)
+        mf = Flow(f, gap=14, vgap=4)                     # 좁으면 한 열로
         mf.grid(row=row, column=0, columnspan=4, sticky="ew")
         for i, mode in enumerate(MODES):
-            tk.Radiobutton(mf, text=t(f"mode_{mode}"), variable=self.v_mode, value=mode, anchor="w", justify="left",
-                           wraplength=self.px(320)).grid(row=i // 2, column=i % 2, sticky="w", padx=(0, 14))
-        sub = ttk.Frame(f)
-        sub.grid(row=row + 1, column=0, columnspan=4, sticky="w", pady=(6, 0))
-        ttk.Label(sub, text=t("slide_hint_pre")).pack(side="left")
-        ttk.Spinbox(sub, from_=5, to=3600, increment=5, width=6, textvariable=self.v_slide_sec).pack(side="left", padx=(6, 4))
-        ttk.Label(sub, text=t("slide_hint"), foreground="#808080", font=("Segoe UI", 8)).pack(side="left", padx=(0, 18))
-        ttk.Label(sub, text=t("fixed_hint")).pack(side="left")
-        self.fixed_combo = ttk.Combobox(sub, textvariable=self.v_fixed, values=names, state="readonly", width=24)
+            rb = tk.Radiobutton(mf, text=t(f"mode_{mode}"), variable=self.v_mode, value=mode, anchor="w", justify="left",
+                                wraplength=self.px(320))
+            rb.fixed_wrap = True
+            mf.add(rb)
+        sub = Flow(f, gap=18)
+        sub.grid(row=row + 1, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        g = ttk.Frame(sub)
+        ttk.Label(g, text=t("slide_hint_pre")).pack(side="left")
+        ttk.Spinbox(g, from_=5, to=3600, increment=5, width=6, textvariable=self.v_slide_sec).pack(side="left", padx=(6, 4))
+        ttk.Label(g, text=t("slide_hint"), foreground="#808080", font=("Segoe UI", 8)).pack(side="left")
+        sub.add(g)
+        g = ttk.Frame(sub)
+        ttk.Label(g, text=t("fixed_hint")).pack(side="left")
+        self.fixed_combo = ttk.Combobox(g, textvariable=self.v_fixed, values=names, state="readonly", width=24)
         self.fixed_combo.pack(side="left", padx=(6, 0))
-        prow = ttk.Frame(f)
-        prow.grid(row=row + 2, column=0, columnspan=4, sticky="w", pady=(4, 0))
-        ttk.Label(prow, text=t("placement_label")).pack(side="left")
-        for val in PLACEMENTS:
-            ttk.Radiobutton(prow, text=t(f"placement_{val}"), variable=self.v_placement, value=val).pack(side="left", padx=(10, 0))
-        orow = ttk.Frame(f)
-        orow.grid(row=row + 3, column=0, columnspan=4, sticky="w", pady=(2, 0))
-        ttk.Label(orow, text=t("overflow_label")).pack(side="left")
-        for val in OVERFLOW_POLICIES:
-            ttk.Radiobutton(orow, text=t(f"policy_{val}"), variable=self.v_overflow, value=val).pack(side="left", padx=(10, 0))
-        irow = ttk.Frame(f)
-        irow.grid(row=row + 4, column=0, columnspan=4, sticky="w", pady=(2, 0))
-        ttk.Label(irow, text=t("indicator_label")).pack(side="left")
-        for val in INDICATORS:
-            ttk.Radiobutton(irow, text=t(f"indicator_{val}"), variable=self.v_indicator, value=val).pack(side="left", padx=(10, 0))
+        sub.add(g)
+        for r_, (lab, var, vals, key) in enumerate((("placement_label", self.v_placement, PLACEMENTS, "placement_{}"),
+                                                     ("overflow_label", self.v_overflow, OVERFLOW_POLICIES, "policy_{}"),
+                                                     ("indicator_label", self.v_indicator, INDICATORS, "indicator_{}"))):
+            fr = Flow(f, gap=10)
+            fr.grid(row=row + 2 + r_, column=0, columnspan=4, sticky="ew", pady=(4 if r_ == 0 else 2, 0))
+            fr.add(ttk.Label(fr, text=t(lab)))
+            for val in vals:
+                fr.add(ttk.Radiobutton(fr, text=t(key.format(val)), variable=var, value=val))
 
         # 모양
         row = self.section(f, "sec_look", row + 5)
@@ -2371,13 +2634,14 @@ class StatusBar:
         lf.grid(row=row, column=0, columnspan=4, sticky="ew")
         ttk.Checkbutton(lf, text=t("style_label"), variable=self.v_label).grid(row=0, column=0, sticky="w")
         ttk.Checkbutton(lf, text=t("item_scoped"), variable=self.v_scoped).grid(row=1, column=0, sticky="w", pady=(2, 0))
-        brow = ttk.Frame(f)
-        brow.grid(row=row + 1, column=0, columnspan=4, sticky="w", pady=(6, 0))
-        ttk.Label(brow, text=t("style_bars")).pack(side="left")
+        brow = Flow(f, gap=10)
+        brow.grid(row=row + 1, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        brow.add(ttk.Label(brow, text=t("style_bars")))
         for val in BAR_STYLES:
-            ttk.Radiobutton(brow, text=t(f"style_bars_{val}"), variable=self.v_bars, value=val).pack(side="left", padx=(10, 0))
-        crow = brow
-        ttk.Label(crow, text=t("style_colors")).pack(side="left", padx=(22, 0))
+            brow.add(ttk.Radiobutton(brow, text=t(f"style_bars_{val}"), variable=self.v_bars, value=val))
+        crow = ttk.Frame(brow)                           # 색 고르기는 한 덩어리
+        brow.add(crow, gap=22)
+        ttk.Label(crow, text=t("style_colors")).pack(side="left")
         for key, var in (("style_label_color", self.v_label_color),):
             ttk.Label(crow, text=t(key)).pack(side="left", padx=(10, 4))
             chip = tk.Label(crow, width=3, relief="solid", bd=1, bg=var.get() or "#e0e0e0")
@@ -2433,7 +2697,7 @@ class StatusBar:
         links = ttk.Frame(f)
         links.grid(row=row + 3, column=0, columnspan=4, sticky="w", pady=(10, 0))
         for key, url in (("link_readme", README_URL), ("menu_support", SUPPORT_URL)):
-            lk = ttk.Label(links, text=t(key), foreground="#0a66c2", cursor="hand2")
+            lk = ttk.Label(links, text=t(key), foreground="#0a66c2", cursor="hand2", wraplength=self.px(690), justify="left")
             lk.pack(anchor="w", pady=(0, 3))
             lk.bind("<Button-1>", lambda e, u=url: webbrowser.open(u))
         bts = ttk.Frame(f)
@@ -2560,7 +2824,7 @@ class StatusBar:
         다른 계정이 된 다른 폴더는 떼어 그 계정의 행에 붙이거나 새 행으로."""
         adopted, detached = acc.reconcile(self.rows, PROVIDERS, only=only)
         for r in adopted:                               # 이전 값은 «저장» 때 버린다 (apply_settings → forget_entry_data)
-            r["label"].set(get_provider(r["provider"]).label(r["path"]))
+            self.row_name_refresh(r)
         for p, d in detached:
             self.add_found_row(p, d)
         return len(adopted) + len(detached)
@@ -2569,8 +2833,8 @@ class StatusBar:
         """저장된 설정에서 같은 확정 (설정 창이 닫혀 있을 때의 «다시 로그인» 성공). 바뀐 폴더 수."""
         adopted, detached = acc.reconcile(self.settings["entries"], PROVIDERS, only=only)
         for e in adopted:
-            e["label"] = get_provider(e["provider"]).label(e["path"])
             self.forget_entry_data(entry_key(e))
+        acc.apply_names(self.settings["entries"], PROVIDERS, self.settings["names"])
         for p, d in detached:
             acc.add_found(self.settings["entries"], p, d)
         if adopted or detached:
@@ -2751,6 +3015,7 @@ class StatusBar:
         lang_changed = new["language"] != self.settings["language"]
         old_acct = {entry_key(e): e.get("acct") or "" for e in self.settings["entries"]}
         self.settings = new
+        self.form_names = dict(new["names"])
         save_settings(self.settings)
         for e in new["entries"]:                           # 다른 계정을 따르게 된 항목 — 이전 계정의 값은 버린다
             k = entry_key(e)
@@ -2836,6 +3101,12 @@ class StatusBar:
         self.blocks_frame = None
         self.layout_cards = []
         self._combos = []
+        try:                                               # 창이 열린 동안 미뤘던 «폴더 계정 바뀜 따라가기»
+            if self.follow_accounts():
+                self.root.after(300, self.refresh_async)
+                self.relayout(force=True)
+        except Exception as e:
+            applog.warn("follow_accounts", e)
 
     # --- «계정이 안 보여요?» 안내 창 ---
     def open_help(self):
@@ -2897,6 +3168,149 @@ def short_path(path, limit=46):
         return p
     head = (limit - 1) * 2 // 5
     return p[:head] + "…" + p[-(limit - 1 - head):]
+
+
+def elide_middle(text, measure, width):
+    """measure(글자) 가 width(px) 안에 들게 가운데를 … 로 줄인다 (경로·태그·상태처럼 길이를 모르는 글자)."""
+    text = str(text)
+    if width <= 0 or measure(text) <= width:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:                                   # 남길 글자 수 n 을 이분 탐색
+        n = (lo + hi + 1) // 2
+        cand = text[:(n + 1) // 2] + "…" + text[len(text) - n // 2:]
+        if measure(cand) <= width:
+            lo = n
+        else:
+            hi = n - 1
+    return text[:(lo + 1) // 2] + "…" + text[len(text) - lo // 2:] if lo else "…"
+
+
+def elided_label(parent, text, **kw):
+    """폭을 요구하지 않는 라벨(width=1) — 받은 칸 폭에 맞춰 가운데를 … 로 줄여 보인다. 긴 글자가 옆 열·버튼을 밀어내지 않게.
+    전체 글자는 lbl.full_text."""
+    import tkinter.font as tkfont
+    kw.setdefault("anchor", "w")
+    lbl = tk.Label(parent, text=text, width=1, **kw)
+    lbl.full_text = str(text)
+    f = tkfont.Font(font=lbl.cget("font"))
+
+    def fit(_e=None):
+        w = lbl.winfo_width() - 4
+        if w > 4:
+            shown = elide_middle(lbl.full_text, f.measure, w)
+            if lbl.cget("text") != shown:
+                lbl.configure(text=shown)
+    lbl.bind("<Configure>", fit, add="+")
+    return lbl
+
+
+def follow_wrap(lbl, anchor):
+    """줄바꿈 글(라벨·라디오)의 wraplength = 기준 프레임(anchor: 탭 안쪽·창 머리)의 오른쪽 끝까지 남은 폭.
+    라벨 자신의 폭이 아니라 기준 프레임 폭으로 재므로 «좁아진 폭 → 더 좁게 줄바꿈» 되먹임이 없다.
+    창 크기·DPI·언어가 바뀌어도 설명 글이 창 밖으로 나가지 않는다."""
+    if getattr(lbl, "_wrap_anchor", None) is anchor:
+        return
+    lbl._wrap_anchor = anchor
+    pad = getattr(anchor, "wrap_pad", 8)
+    extra = getattr(lbl, "wrap_extra", 0)            # 라디오·체크의 표시 칸처럼 글자 앞에 붙는 폭
+
+    def fit(_e=None):
+        try:
+            if not lbl.winfo_exists() or not anchor.winfo_exists():
+                return
+            aw = anchor.winfo_width()
+            if aw <= 1:
+                return
+            relx = lbl.winfo_rootx() - anchor.winfo_rootx()
+            w = max(80, aw - max(0, relx) - pad - extra)
+            if int(float(str(lbl.cget("wraplength")) or 0)) != w:
+                lbl.configure(wraplength=w)
+        except (tk.TclError, ValueError):
+            pass
+    lbl.bind("<Configure>", fit, add="+")
+    anchor.bind("<Configure>", fit, add="+")
+
+
+class Flow(ttk.Frame):
+    """넘치면 다음 줄로 내려가는 가로 줄 (위젯을 place 로 놓는다). 요청 폭 = 가장 넓은 항목 하나 —
+    부모가 가로로 늘려 줘야 한다(grid sticky="ew" / pack fill="x"). 긴 언어·높은 배율·좁은 창에서도 오른쪽이 잘리지 않는다."""
+
+    def __init__(self, parent, gap=6, vgap=3, **kw):
+        ttk.Frame.__init__(self, parent, **kw)
+        self.gap, self.vgap, self.items = gap, vgap, []
+        self.bind("<Configure>", self._layout, add="+")
+
+    def add(self, w, gap=None):
+        self.items.append((w, self.gap if gap is None else gap))
+        w.bind("<Configure>", self._soon, add="+")     # 항목 크기가 나중에 바뀌어도(안의 위젯이 나중에 붙는 등) 다시 놓는다
+        self._layout()
+        return w
+
+    def _soon(self, _e=None):
+        if not getattr(self, "_pending", False):
+            self._pending = True
+
+            def run():
+                self._pending = False
+                try:
+                    if self.winfo_exists():
+                        self._layout()
+                except tk.TclError:
+                    pass
+            self.after_idle(run)
+
+    def _layout(self, _e=None):
+        items = [(w, g) for w, g in self.items if w.winfo_exists()]
+        if not items:
+            return
+        W = self.winfo_width()
+        if W <= 1:                                   # 아직 크기를 모름 — 한 줄로 놓는다
+            W = sum(w.winfo_reqwidth() + g for w, g in items)
+        lines, cur, x = [], [], 0
+        for w, g in items:
+            rw = w.winfo_reqwidth()
+            if cur and x + g + rw > W:
+                lines.append(cur)
+                cur, x = [], 0
+            x += (g if cur else 0)
+            cur.append((w, x))
+            x += rw
+        lines.append(cur)
+        y = 0
+        for ln in lines:
+            lh = max(w.winfo_reqheight() for w, _x in ln)
+            for w, x in ln:
+                w.place(in_=self, x=x, y=y + (lh - w.winfo_reqheight()) // 2)
+            y += lh + self.vgap
+        want_w, want_h = max(w.winfo_reqwidth() for w, _g in items), max(1, y - self.vgap)
+        if int(str(self.cget("width")) or 0) != want_w or int(str(self.cget("height")) or 0) != want_h:
+            self.configure(width=want_w, height=want_h)
+
+
+class ScrollArea:
+    """세로 스크롤 영역 — 안쪽 프레임의 폭은 보이는 폭에 맞춘다(가로로 넘치지 않게), 높이가 넘치면 스크롤.
+    마우스 휠은 설정 창이 한 곳(on_wheel)에서 포인터 아래의 ScrollArea 로 보낸다."""
+
+    def __init__(self, parent, bg="#f3f3f3", padding=(14, 8, 14, 12), width=400, height=300, style=None):
+        self.outer = ttk.Frame(parent)
+        self.canvas = tk.Canvas(self.outer, highlightthickness=0, bd=0, bg=bg, width=width, height=height)
+        self.sb = ttk.Scrollbar(self.outer, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.sb.set)
+        self.sb.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.inner = ttk.Frame(self.canvas, padding=padding, **({"style": style} if style else {}))
+        self.inner.wrap_pad = padding[2] + 6          # 줄바꿈 글의 기준 (fit_wraps)
+        self.win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=(0, 0, e.width, e.height)))
+        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(self.win, width=e.width))
+        self.canvas.scroll_area = self
+
+    def scroll(self, units):
+        if self.inner.winfo_height() > self.canvas.winfo_height():
+            self.canvas.yview_scroll(units, "units")
+            return True
+        return False
 
 
 def rounded_points(x0, y0, x1, y1, r, segs=6):
