@@ -332,19 +332,100 @@ def startup_discover(settings, providers):
     return added, before != after
 
 
-def rescan(entries, providers):
-    """«다시 탐색» — 사용자가 직접 누른 것이므로 지웠던 계정도 다시 붙인다. (새 항목 수, alt 로 붙인 수)."""
+def rescan(entries, providers, dismissed=None, skipped=None):
+    """«다시 탐색» — 목록에 없는 계정을 다시 붙인다. 사용자가 **삭제한 계정**(dismissed)은 건너뛴다
+    («삭제한 계정 복원» 을 눌러야 돌아온다 — 지운 계정이 다시 탐색 때마다 되살아나지 않게).
+    skipped: 리스트를 주면 건너뛴 (제공자, 폴더) 를 담는다. → (새 항목 수, alt 로 붙인 수)."""
     added = attached = 0
+    dismissed = set(dismissed or [])
     for p in providers:
         try:
             found = p.discover_sources()
         except Exception:
             found = []
         for d, _src in found:
+            if is_dismissed(dismissed, p, d):
+                if skipped is not None:
+                    skipped.append((p, d))
+                continue
             st, _ = add_found(entries, p, d)
             added += st == "added"
             attached += st == "attached"
     return added, attached
+
+
+# ---------- 삭제한 계정 (다시 탐색이 되살리지 않는다) ----------
+# settings["dismissed"] = ["<제공자>|<정규화 폴더>", "acct:<제공자>|<계정 해시>", ...]  (경로·해시만 — 토큰·이메일 없음)
+
+DISMISSED_MAX = 200
+
+
+def sanitize_dismissed(raw):
+    if not isinstance(raw, list):
+        return []
+    return [str(x)[:1024] for x in raw if isinstance(x, str) and x][-DISMISSED_MAX:]
+
+
+def dismiss_keys(e):
+    """항목 하나(삭제됨)를 가리키는 키들 — 그 항목의 모든 폴더 + 계정 해시."""
+    keys = [f"{e['provider']}|{norm(p)}" for p in entry_paths(e)]
+    if e.get("acct"):
+        keys.append(f"acct:{e['provider']}|{e['acct']}")
+    return keys
+
+
+def is_dismissed(dismissed, provider, path, acct=None):
+    """이 폴더(또는 이 폴더의 로그인 계정)가 삭제된 것인가."""
+    if f"{provider.id}|{norm(path)}" in dismissed:
+        return True
+    acct = acct_id(provider, path) if acct is None else acct
+    return bool(acct) and f"acct:{provider.id}|{acct}" in dismissed
+
+
+def dismiss(dismissed, e):
+    """항목을 삭제 목록에 올린다 (순서 유지·중복 없음·상한)."""
+    out = [k for k in dismissed if k not in set(dismiss_keys(e))] + dismiss_keys(e)
+    return out[-DISMISSED_MAX:]
+
+
+def undismiss(dismissed, provider, path, acct=None):
+    """사용자가 직접 추가한 폴더·계정은 삭제 목록에서 뺀다."""
+    acct = acct_id(provider, path) if acct is None else acct
+    drop = {f"{provider.id}|{norm(path)}"}
+    if acct:
+        drop.add(f"acct:{provider.id}|{acct}")
+    return [k for k in dismissed if k not in drop]
+
+
+# ---------- 보이는 계정 고르기 (모두 / 서비스별 하나씩 전환) ----------
+# settings["view_mode"] = "all" | "switch", settings["active"] = {제공자 id: 항목 키}.
+# switch: 켜 둔 계정 중 서비스마다 «활성» 하나만 바에 보인다 (조회는 켜 둔 전부 — 전환하면 바로 값이 보이게).
+
+VIEW_MODES = ("all", "switch")
+
+
+def sanitize_view_mode(v):
+    return v if v in VIEW_MODES else "all"
+
+
+def sanitize_active(raw):
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k)[:64]: str(v)[:2048] for k, v in raw.items() if isinstance(k, str) and isinstance(v, str) and v}
+
+
+def shown_entries(entries, mode, active, key_of):
+    """바에 그릴 항목. all 이면 그대로, switch 면 서비스마다 활성 항목 하나 (활성이 없거나 꺼졌으면 그 서비스의 첫 항목)."""
+    entries = list(entries)
+    if mode != "switch":
+        return entries
+    active = active or {}
+    pick = {}
+    for e in entries:
+        pid = e["provider"]
+        if pid not in pick or key_of(e) == active.get(pid):
+            pick[pid] = e
+    return [e for e in entries if pick.get(e["provider"]) is e]
 
 
 def duplicate_groups(entries):

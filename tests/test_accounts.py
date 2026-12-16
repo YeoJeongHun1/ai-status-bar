@@ -606,3 +606,52 @@ def test_migrate_names_from_previous_version(home):
     acc.apply_names(entries, [CLAUDE, CODEX], names)
     assert entries[2]["acct"] != old_codex and entries[2]["label"] != "이상한이름"   # 옛 이름이 새 계정에 붙지 않는다
     assert entries[0]["label"] == "one" and entries[1]["label"] == "업무"
+
+
+# ---------- 삭제한 계정은 «다시 탐색» 이 되살리지 않는다 · 서비스별 활성 계정(전환) ----------
+
+def _codex_dir(path, user="u1", account="a1"):
+    os.makedirs(path, exist_ok=True)
+    claims = base64.urlsafe_b64encode(json.dumps({"exp": 4102444800, "https://api.openai.com/auth": {"chatgpt_user_id": user}}).encode()).decode().rstrip("=")
+    with open(os.path.join(path, "auth.json"), "w", encoding="utf-8") as f:
+        json.dump({"auth_mode": "chatgpt", "tokens": {"access_token": f"h.{claims}.s", "id_token": f"h.{claims}.s", "account_id": account}}, f)
+    return str(path)
+
+
+def test_rescan_skips_dismissed_and_restore_brings_back(home):
+    d = _codex_dir(home / "home" / ".codex")
+    entries = []
+    assert acc.rescan(entries, [CODEX]) == (1, 0)
+    dismissed = acc.dismiss([], entries.pop())                       # 사용자가 삭제
+    skipped = []
+    assert acc.rescan(entries, [CODEX], dismissed, skipped) == (0, 0) and entries == [] and len(skipped) == 1
+    assert acc.rescan(entries, [CODEX], []) == (1, 0)                # «삭제한 계정 복원» = 목록을 비우고 탐색
+
+
+def test_dismissed_matches_same_account_in_another_folder_and_undismiss(home):
+    a = _codex_dir(home / "home" / ".codex")
+    b = _codex_dir(home / "home" / ".codex-b")                       # 같은 계정(같은 user/account)의 다른 폴더
+    entry = acc.new_entry(CODEX, a, acc.acct_id(CODEX, a))
+    dismissed = acc.dismiss([], entry)
+    assert acc.is_dismissed(set(dismissed), CODEX, a) and acc.is_dismissed(set(dismissed), CODEX, b)
+    assert not acc.is_dismissed(set(dismissed), CLAUDE, a)           # 다른 서비스는 영향 없음
+    left = acc.undismiss(dismissed, CODEX, b)                        # 직접 추가한 폴더 + 그 계정은 목록에서 빠지고
+    assert not any(k.startswith("acct:") for k in left) and len(left) == 1   # 옛 폴더 키만 남는다
+    assert acc.dismiss(dismissed, entry) == dismissed                # 중복으로 쌓이지 않는다
+
+
+def test_sanitize_dismissed_and_active():
+    assert acc.sanitize_dismissed(None) == [] and acc.sanitize_dismissed(["a", 3, ""]) == ["a"]
+    assert acc.sanitize_view_mode("switch") == "switch" and acc.sanitize_view_mode("x") == "all"
+    assert acc.sanitize_active({"codex": "codex|C", "bad": 1, "x": ""}) == {"codex": "codex|C"}
+
+
+def test_shown_entries_switch_picks_one_per_provider():
+    key = lambda e: f"{e['provider']}|{e['path']}"                   # noqa: E731
+    es = [{"provider": "claude_code", "path": "A"}, {"provider": "codex", "path": "C"},
+          {"provider": "claude_code", "path": "B"}, {"provider": "codex", "path": "D"}]
+    assert acc.shown_entries(es, "all", {}, key) == es
+    assert [key(e) for e in acc.shown_entries(es, "switch", {}, key)] == ["claude_code|A", "codex|C"]          # 활성 없으면 첫 항목
+    act = {"claude_code": "claude_code|B", "codex": "codex|D"}
+    assert [key(e) for e in acc.shown_entries(es, "switch", act, key)] == ["claude_code|B", "codex|D"]        # 원래 순서 유지
+    assert [key(e) for e in acc.shown_entries(es, "switch", {"codex": "codex|gone"}, key)] == ["claude_code|A", "codex|C"]

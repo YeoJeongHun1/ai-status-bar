@@ -270,3 +270,14 @@ def test_block_label_tokens_follow_account_name():
     assert bm.block_name(blocks[0], {KEY(A): renamed}, lambda e: "Claude") == "새이름"
     assert bm.fill_tokens("{service}·{account}", renamed, "Claude") == "Claude·새이름"
     assert bm.sanitize_bar(bar)["blocks"][0]["label"] == "{account}"
+
+
+# ---------- custom 인데 어느 블록에도 없는 켜진 계정은 자동 블록으로 보인다 ----------
+
+def test_custom_layout_appends_unreferenced_enabled_accounts():
+    bar = bm.sanitize_bar({"layout": "custom", "blocks": [{"id": "b1", "label": "Claude", "lines": [{"account": KEY(A), "metric": "long"}]}]})
+    blocks = bm.blocks_for(bar, [A, B, C], KEY)
+    assert [b["id"] for b in blocks] == ["b1", KEY(B), KEY(C)]            # 지정 블록 + 나머지 켜진 계정 (Codex 가 안 뜨던 버그)
+    assert blocks[1].get("auto") and blocks[2].get("auto")
+    assert [b["id"] for b in bm.blocks_for(bar, [A], KEY)] == ["b1"]     # 다 가리키고 있으면 그대로
+    assert [b["id"] for b in bm.blocks_for(bar, [C], KEY)] == [KEY(C)]   # 지정 블록의 계정이 꺼졌으면 블록은 빠진다

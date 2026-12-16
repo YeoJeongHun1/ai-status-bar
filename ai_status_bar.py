@@ -99,6 +99,9 @@ DEFAULT_SETTINGS = {
     "official_hide_unsupported": True,
     "seen_providers": [],        # 자동 탐색을 한 번 돌린 제공자 — 새 제공자가 추가되면 그것만 한 번 더 탐색한다
     "discovered": [],            # 탐색이 한 번이라도 내놓은 폴더("provider|정규화 경로") — 지운 계정을 다시 붙이지 않는다
+    "view_mode": "all",          # all = 켜 둔 계정 모두 / switch = 서비스마다 «활성» 계정 하나만 (전환) — accounts.shown_entries
+    "active": {},                # switch 일 때 서비스별 활성 항목 {제공자 id: "provider|path"}
+    "dismissed": [],             # 사용자가 삭제한 계정(폴더·계정 해시) — «다시 탐색» 이 되살리지 않는다. accounts.dismiss
     "names": {},                 # 직접 입력한 표시 이름 {계정 해시(또는 dir:폴더 해시): 이름} — 없으면 계정 ID. accounts.py
 }
 PROVIDERS = all_providers()
@@ -172,6 +175,9 @@ def load_settings():
     # 바 구성 — 이 키가 없는 이전 판 설정은 «auto»(계정마다 블록 하나 = 이전과 같은 화면)
     s["bar"] = bm.drop_accounts(bm.sanitize_bar(raw.get("bar")), {entry_key(e) for e in entries})
     s["discovered"] = acc.sanitize_discovered(raw.get("discovered"))
+    s["view_mode"] = acc.sanitize_view_mode(raw.get("view_mode"))
+    s["active"] = acc.sanitize_active(raw.get("active"))
+    s["dismissed"] = acc.sanitize_dismissed(raw.get("dismissed"))
     s["names"] = acc.sanitize_names(raw.get("names"))        # 이전 판 설정이면 None → StatusBar 시작 때 migrate_names
     return s
 
@@ -195,6 +201,12 @@ def save_settings(s):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(s, f, ensure_ascii=False, indent=1)
     os.replace(tmp, SETTINGS_PATH)
+
+
+def effective_bar(settings):
+    """그릴 바 구성 — «전환» 모드에서는 사용자 지정 블록 대신 활성 계정마다 자동 블록 (지정 블록이 비활성 계정을 가리켜 사라지지 않게)."""
+    bar = settings["bar"]
+    return dict(bar, layout="auto") if settings.get("view_mode") == "switch" else bar
 
 
 def enabled_entries_of(settings):
@@ -408,7 +420,8 @@ class StatusBar:
         return m
 
     # --- 항목 ---
-    def enabled_entries(self):
+    def enabled_entries(self, every=False):
+        """바에 그릴 항목. every=True 면 «전환» 모드여도 켜 둔 계정 전부 (알림·조회용)."""
         out = []
         S = self.cfg()
         for e in (self._ov["entries"] if self._ov else S["entries"]):
@@ -420,14 +433,14 @@ class StatusBar:
             if self.official() and not p.supports_official and S["official_hide_unsupported"]:
                 continue
             out.append(e)
-        return out
+        return out if every else acc.shown_entries(out, S.get("view_mode"), S.get("active"), entry_key)
 
     def entries_by_key(self):
         return {entry_key(e): e for e in (self._ov["entries"] if self._ov else self.cfg()["entries"])}
 
     def blocks(self):
         """그릴 수 있는 블록 전부 (표시 방식 적용 전). auto = 켜진 계정마다 하나, custom = 사용자가 구성한 것."""
-        return bm.blocks_for(self.cfg()["bar"], self.enabled_entries(), entry_key)
+        return bm.blocks_for(effective_bar(self.cfg()), self.enabled_entries(), entry_key)
 
     def visible_blocks(self):
         """지금 바에 그릴 블록들 — 표시 방식(모두/클릭/슬라이드/고정)은 블록 단위로 돈다."""
@@ -526,6 +539,7 @@ class StatusBar:
             M(lambda _: self.tray_status(), None, enabled=False),
             pystray.Menu.SEPARATOR,
             M(lambda _: t("menu_settings"), lambda: self.call_soon(self.open_settings), default=True),
+            M(lambda _: t("menu_accounts"), pystray.Menu(self.tray_account_items)),
             M(lambda _: t("menu_next"), lambda: self.call_soon(self.next_entry)),
             M(lambda _: t("menu_refresh"), lambda: self.call_soon(lambda: self.refresh_async(manual=True))),
             M(lambda _: t("menu_readme"), lambda: webbrowser.open(README_URL)),
@@ -534,6 +548,60 @@ class StatusBar:
         )
         self.tray = pystray.Icon("ai-status-bar", draw_icon(None), APP_TITLE, menu=menu)
         self.tray.run_detached()
+
+    def tray_account_items(self):
+        """트레이 «계정 전환» 하위 메뉴 — 서비스별로 켜 둔 계정을 라디오로. 고르면 «전환» 모드가 되어 그 계정만 바에 보인다. (트레이 스레드: 읽기만)"""
+        import pystray
+        M = pystray.MenuItem
+        S = self.settings
+        items = []
+        for p in PROVIDERS:
+            ents = [e for e in S["entries"] if e["provider"] == p.id and e["enabled"]]
+            for e in ents:
+                items.append(self.tray_account_item(M, p, e))
+            if ents:
+                items.append(pystray.Menu.SEPARATOR)
+        if not items:
+            return [M(lambda _: t("tray_no_entries"), None, enabled=False)]
+        items.append(M(lambda _: t("view_all_short"), lambda icon, item: self.call_soon(lambda: self.set_view_mode("all")),
+                       checked=lambda item: S.get("view_mode") != "switch", radio=True))
+        return items
+
+    def tray_account_item(self, M, p, e):
+        """pystray 는 (icon, item) 두 인자만 받는 함수를 요구한다 — 기본 인자 람다 대신 클로저."""
+        pid, k = p.id, entry_key(e)
+
+        def act(icon, item):
+            self.call_soon(lambda: self.set_active(pid, k))
+
+        def checked(item):
+            return self.settings.get("view_mode") == "switch" and self.active_of(pid) == k
+        return M(f"{p.short} · {e['label']}", act, checked=checked, radio=True)
+
+    def active_of(self, pid):
+        ents = [e for e in self.settings["entries"] if e["provider"] == pid and e["enabled"]]
+        shown = acc.shown_entries(ents, "switch", self.settings.get("active"), entry_key)
+        return entry_key(shown[0]) if shown else ""
+
+    def set_active(self, pid, key):
+        """트레이에서 계정 전환 — 전환 모드로 바꾸고 그 서비스의 활성 계정을 key 로. 저장하고 바로 다시 그린다."""
+        self.settings["view_mode"] = "switch"
+        self.settings["active"] = dict(self.settings.get("active") or {}, **{pid: key})
+        self.after_view_change()
+
+    def set_view_mode(self, mode):
+        self.settings["view_mode"] = acc.sanitize_view_mode(mode)
+        self.after_view_change()
+
+    def after_view_change(self):
+        save_settings(self.settings)
+        self.cur = 0
+        self.relayout(force=True)
+        if self.settings_win:                              # 열려 있는 설정 창에도 반영
+            self.v_view.set(self.settings["view_mode"])
+            for pid, k in (self.settings.get("active") or {}).items():
+                if pid in self.active_vars:
+                    self.active_vars[pid].set(k)
 
     def tray_status(self):
         ents = self.enabled_entries()
@@ -1503,7 +1571,7 @@ class StatusBar:
         """80% / 95% 알림 1회 — 계정(acct) 단위라 같은 계정이 여러 항목·여러 줄에 있어도 한 번만.
         오래된 값(만료 계정의 캐시)·리셋이 지난 창으로는 알리지 않는다."""
         now = datetime.now()
-        for e in self.enabled_entries():
+        for e in self.enabled_entries(every=True):
             d = self.data.get(entry_key(e)) or {}
             u = d.get("usage")
             if not u or bm.stale_seconds(d, now, self.official(), self.stale_after()) is not None:
@@ -1581,8 +1649,24 @@ class StatusBar:
             "official_hide_unsupported": self.v_hide.get(),
             "seen_providers": [p.id for p in PROVIDERS],
             "discovered": sorted(discovered),
+            "view_mode": self.v_view.get() if hasattr(self, "v_view") else self.settings.get("view_mode", "all"),
+            "active": self.form_active(),
+            "dismissed": list(getattr(self, "form_dismissed", None) if getattr(self, "form_dismissed", None) is not None else self.settings.get("dismissed") or []),
             "names": self.form_names_value(),
         }
+
+    def active_key_for(self, pid):
+        """서비스 pid 의 활성 항목 키 — 고른 것이 목록에 있고 켜져 있으면 그것, 아니면 켜진 첫 항목(없으면 첫 항목)."""
+        rows = [r for r in getattr(self, "rows", []) if r["provider"] == pid]
+        on = [r for r in rows if r["enabled"].get()] or rows
+        want = self.active_vars[pid].get() if getattr(self, "active_vars", None) and pid in self.active_vars else ""
+        keys = [entry_key(r) for r in on]
+        return want if want in keys else (keys[0] if keys else "")
+
+    def form_active(self):
+        if not getattr(self, "active_vars", None):
+            return dict(self.settings.get("active") or {})
+        return {pid: k for pid in self.active_vars for k in [self.active_key_for(pid)] if k}
 
     def form_names_value(self):
         """«직접 입력» 이름 → settings["names"] (계정에 묶음). «계정 ID» 로 둔 계정은 지운다. 목록에 없는 계정의 이름은 남긴다
@@ -1602,7 +1686,9 @@ class StatusBar:
         entries = self.form_entries()
         bar = self.bar_form_value(entries)
         by = {entry_key(e): e for e in entries}
-        blks = bm.blocks_for(bar, [e for e in entries if e["enabled"]], entry_key)
+        view = self.v_view.get() if hasattr(self, "v_view") else self.settings.get("view_mode")
+        shown = acc.shown_entries([e for e in entries if e["enabled"]], view, self.form_active(), entry_key)
+        blks = bm.blocks_for(effective_bar({"bar": bar, "view_mode": view}), shown, entry_key)
         return [(b["id"], bm.block_name(b, by, lambda e: get_provider(e["provider"]).short)) for b in blks]
 
     def snapshot(self):
@@ -1889,6 +1975,17 @@ class StatusBar:
     # --- 탭 1: 계정 ---
     def build_tab_entries(self, f):
         row = self.section(f, "sec_entries", 0, hint="hint_autodiscover")
+        self.v_view = self.watch_var(tk.StringVar(value=self.settings.get("view_mode", "all")))
+        self.v_view.trace_add("write", lambda *a: self.settings_win and self.root.after_idle(self.rebuild_rows))
+        self.active_vars = {p.id: self.watch_var(tk.StringVar(value=(self.settings.get("active") or {}).get(p.id, ""))) for p in PROVIDERS}
+        self.form_dismissed = list(self.settings.get("dismissed") or [])
+        vf = Flow(f, gap=14, vgap=4)
+        vf.grid(row=row, column=0, columnspan=4, sticky="ew", pady=(0, 2))
+        for v in acc.VIEW_MODES:
+            vf.add(tk.Radiobutton(vf, text=t(f"view_{v}"), variable=self.v_view, value=v, anchor="w", justify="left", wraplength=self.px(330)))
+        ttk.Label(f, text=t("view_hint"), foreground="#808080", font=("Segoe UI", 8), wraplength=self.px(690), justify="left").grid(
+            row=row + 1, column=0, columnspan=4, sticky="w", pady=(0, 8))
+        row += 2
         self.rows_frame = ttk.Frame(f)
         self.rows_frame.grid(row=row, column=0, columnspan=4, sticky="ew")
         self.rows = []
@@ -1901,6 +1998,7 @@ class StatusBar:
             btns.add(ttk.Button(btns, text=t("btn_add_account"), command=self.add_account))
         btns.add(ttk.Button(btns, text=t("btn_add_folder"), command=self.add_folder_dialog))
         btns.add(ttk.Button(btns, text=t("btn_rescan"), command=self.rescan))
+        self.restore_btn = btns.add(ttk.Button(btns, text=t("btn_restore_removed"), command=self.restore_removed))
         self.merge_btn = btns.add(ttk.Button(btns, text=t("btn_merge_same"), command=self.merge_rows))
         btns.add(ttk.Button(btns, text=t("btn_why_missing"), command=self.open_help))
         self.rescan_label = ttk.Label(f, text="", foreground="#404040", font=("Segoe UI", 9), wraplength=self.px(690), justify="left")
@@ -1955,6 +2053,8 @@ class StatusBar:
             child.destroy()
         if getattr(self, "merge_btn", None):
             self.merge_btn.configure(state="normal" if acc.duplicate_groups(self.rows) else "disabled")
+        if getattr(self, "restore_btn", None):
+            self.restore_btn.configure(state="normal" if self.form_dismissed else "disabled")
         if not self.rows:
             ttk.Label(self.rows_frame, text=t("no_entries_row"), foreground="#a05020", wraplength=self.px(680), justify="left").grid(row=0, column=0, sticky="w")
             self.fit_wraps(self.rows_frame)
@@ -2007,6 +2107,11 @@ class StatusBar:
         if relogin:
             txt += "  — " + t("st_do_relogin")
         elided_label(top, txt, bg="#ffffff", fg=col, font=("Segoe UI", 8)).grid(row=0, column=2, sticky="ew")
+        if self.v_view.get() == "switch":                 # 서비스마다 활성 계정 하나 — 오르카처럼 눌러서 전환
+            var = self.active_vars[r["provider"]]
+            var.set(self.active_key_for(r["provider"]))
+            tk.Radiobutton(top, text=t("active_radio"), variable=var, value=entry_key(r), bg="#ffffff", activebackground="#ffffff",
+                           font=("Segoe UI", 9, "bold"), anchor="e").grid(row=0, column=3, sticky="e", padx=(8, 0))
         # 2줄: 표시 이름 — 좁으면 5h/7d 가 다음 줄로 (Flow)
         mid = Flow(card, style="Card.TFrame")
         mid.grid(row=1, column=1, sticky="ew", pady=(3, 0))
@@ -2092,6 +2197,7 @@ class StatusBar:
                 return
             if ans:
                 self.pending_delete.append(r["path"])
+        self.form_dismissed = acc.dismiss(self.form_dismissed, r)      # «다시 탐색» 이 되살리지 않는다
         self.rows.remove(r)
         self.purge_block_lines({entry_key(x) for x in self.rows})
         self.rebuild_rows()
@@ -2767,6 +2873,7 @@ class StatusBar:
         if not os.path.isfile(os.path.join(d, p.cred_file)):
             if not messagebox.askyesno(APP_TITLE, t("no_cred_confirm", file=p.cred_file, name=p.name), parent=self.settings_win):
                 return
+        self.form_dismissed = acc.undismiss(self.form_dismissed, p, d)    # 직접 추가한 폴더는 삭제 목록에서 뺀다
         st, r = self.add_found_row(p, d)
         if st == "attached":
             messagebox.showinfo(APP_TITLE, t("attached_same_account", label=r["label"].get()), parent=self.settings_win)
@@ -2800,23 +2907,34 @@ class StatusBar:
         """«다시 탐색» — 사용자가 누른 것이므로 전에 지운 계정도 다시 붙인다. 같은 계정의 폴더는 그 항목에 붙인다.
         폴더의 로그인 계정이 바뀐 것도 여기서 확정한다(reconcile_rows)."""
         changed = self.reconcile_rows()
-        added = attached = 0
+        added = attached = skipped = 0
+        dismissed = set(self.form_dismissed)
         for p in discovery_providers():
             try:
                 found = p.discover_sources()
             except Exception:
                 found = []
             for d, _src in found:
+                if acc.is_dismissed(dismissed, p, d):       # 사용자가 삭제한 계정은 건너뛴다
+                    skipped += 1
+                    continue
                 st, _ = self.add_found_row(p, d)
                 added += st == "added"
                 attached += st == "attached"
         self.rebuild_rows()
         msg = t("rescan_found", n=added) if added else t("rescan_none")
+        if skipped:
+            msg += "  " + t("rescan_skipped_removed", n=skipped)
         if attached:
             msg += "  " + t("rescan_attached", n=attached)
         if changed:
             msg += "  " + t("account_changed_applied", n=changed)
         self.rescan_label.configure(text=msg)
+
+    def restore_removed(self):
+        """«삭제한 계정 복원» — 삭제 목록을 비우고 다시 탐색한다."""
+        self.form_dismissed = []
+        self.rescan()
 
     def reconcile_rows(self, only=None):
         """설정 창 목록에서 폴더의 계정 바뀜을 확정 (accounts.reconcile). 바뀐 폴더 수.
@@ -2936,10 +3054,12 @@ class StatusBar:
         parent = self.settings_win
         if job["new"]:
             if self.settings_win:
+                self.form_dismissed = acc.undismiss(self.form_dismissed, p, folder)
                 st, r = self.add_found_row(p, folder)
                 label = r["label"].get() if r else ""
                 self.rebuild_rows()
             else:
+                self.settings["dismissed"] = acc.undismiss(self.settings.get("dismissed") or [], p, folder)
                 st, e = acc.add_found(self.settings["entries"], p, folder)
                 label = e["label"] if e else ""
                 self.settings.setdefault("discovered", [])
