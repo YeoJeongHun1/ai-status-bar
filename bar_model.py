@@ -146,11 +146,16 @@ def auto_blocks(entries, key_of):
 
 
 def blocks_for(bar, entries, key_of):
-    """지금 그릴 블록들. custom 은 켜진 계정을 가리키는 줄이 하나라도 있는 블록만."""
+    """지금 그릴 블록들. custom 은 켜진 계정을 가리키는 줄이 하나라도 있는 블록 + 어느 블록에도 없는 켜진 계정(자동 블록)."""
     if bar["layout"] != "custom":
         return auto_blocks(entries, key_of)
     keys = {key_of(e) for e in entries}
-    return [blk for blk in bar["blocks"] if any(ln["account"] in keys for ln in blk["lines"])]
+    out = [blk for blk in bar["blocks"] if any(ln["account"] in keys for ln in blk["lines"])]
+    # 켜져 있는데 어느 블록의 줄도 가리키지 않는 계정(나중에 추가·로그인한 계정)은 자동 블록으로 덧붙인다 —
+    # 그렇지 않으면 «연결됐는데 바에 아무것도 안 뜨는» 계정이 생긴다. 숨기려면 계정을 끄면 된다.
+    used = {ln["account"] for blk in out for ln in blk["lines"]}
+    out += auto_blocks([e for e in entries if key_of(e) not in used], key_of)
+    return out
 
 
 def block_accounts(block):
